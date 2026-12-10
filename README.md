@@ -140,6 +140,8 @@ src/
   pipeline.rs     convert -> metadata -> cover -> fix -> send, per book
   watcher.rs      polling folder watch (safe on half-copied downloads)
   gui.rs, ui/     Slint desktop UI; all work runs on a worker thread
+src/bin/          ebook-native-convert SRC DEST.epub: the built-in converters alone,
+                  for scripts and containers without calibre
 examples/         native_check: converts files and verifies the EPUBs
 fuzz/             cargo-fuzz targets for every parser
 packaging/        .desktop, icons, package build script
