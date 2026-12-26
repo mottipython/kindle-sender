@@ -136,11 +136,10 @@ pub fn tidy(html: &str, hooks: &mut dyn Hooks) -> Parsed {
             remap.push(None);
         }
     }
-    let last = parts.len().saturating_sub(1);
     let anchors = ser
         .anchors
         .into_iter()
-        .map(|(k, v)| (k, remap.get(v).copied().flatten().unwrap_or(last.min(v))))
+        .filter_map(|(k, v)| remap.get(v).copied().flatten().map(|nv| (k, nv)))
         .collect();
     Parsed { parts, titles, anchors }
 }
@@ -301,5 +300,44 @@ impl Ser<'_> {
             self.walk(c);
         }
         self.depth -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::fix_links;
+
+    struct NoopHooks;
+    impl Hooks for NoopHooks {
+        fn attr(&mut self, _tag: &str, _name: &str, _value: &str) -> Hook {
+            Hook::Pass
+        }
+    }
+
+    #[test]
+    fn test_dropped_empty_part_does_not_leave_dangling_anchor() {
+        let html = "<html><body>\
+            <p><a href=\"#ch2\">go</a></p>\
+            <hr class=\"ks-pagebreak\"/>\
+            <a id=\"ch2\"></a>\
+            <hr class=\"ks-pagebreak\"/>\
+            <h1>Ch2</h1><p>text</p>\
+            </body></html>";
+        let mut hooks = NoopHooks;
+        let mut parsed = tidy(html, &mut hooks);
+        assert!(
+            !parsed.anchors.contains_key("ch2"),
+            "dropped part's anchor must not stay in anchors"
+        );
+        let files: Vec<String> = (0..parsed.parts.len())
+            .map(|i| format!("chapter{}.xhtml", i + 1))
+            .collect();
+        fix_links(&mut parsed.parts, &files, &parsed.anchors);
+        assert!(
+            !parsed.parts[0].contains("#ch2"),
+            "must not emit dead fragment link: {}",
+            parsed.parts[0]
+        );
     }
 }
