@@ -73,7 +73,7 @@ pub fn read_all<P: AsRef<Path>>(path: P) -> Result<EpubContents, EpubFixError> {
             .by_index(i)
             .map_err(|e| EpubFixError::CorruptEntry(e.to_string()))?;
         let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
-        let mut data = Vec::with_capacity(entry.size() as usize);
+        let mut data = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
         entry
             .read_to_end(&mut data)
             .map_err(|e| EpubFixError::CorruptEntry(format!("{}: {}", name, e)))?;

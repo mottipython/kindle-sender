@@ -146,3 +146,91 @@ fn test_epub_fixes_invalid_and_missing_language() {
     assert!(changes_clean.is_empty());
     assert_eq!(std::fs::read(&clean).unwrap(), before, "already-clean book untouched");
 }
+
+#[test]
+fn test_read_all_ignores_bogus_zip64_size() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("bogus_size.epub");
+    let name = b"test.txt";
+    let mut extra = Vec::new();
+    extra.extend_from_slice(&0x0001u16.to_le_bytes());
+    extra.extend_from_slice(&16u16.to_le_bytes());
+    extra.extend_from_slice(&0x7FFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+    extra.extend_from_slice(&0u64.to_le_bytes());
+
+    let mut lfh = Vec::new();
+    lfh.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    lfh.extend_from_slice(&45u16.to_le_bytes());
+    lfh.extend_from_slice(&0u16.to_le_bytes());
+    lfh.extend_from_slice(&0u16.to_le_bytes());
+    lfh.extend_from_slice(&0u16.to_le_bytes());
+    lfh.extend_from_slice(&0u16.to_le_bytes());
+    lfh.extend_from_slice(&0u32.to_le_bytes());
+    lfh.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    lfh.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    lfh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    lfh.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    lfh.extend_from_slice(name);
+    lfh.extend_from_slice(&extra);
+
+    let mut cdh = Vec::new();
+    cdh.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    cdh.extend_from_slice(&45u16.to_le_bytes());
+    cdh.extend_from_slice(&45u16.to_le_bytes());
+    cdh.extend_from_slice(&0u16.to_le_bytes());
+    cdh.extend_from_slice(&0u16.to_le_bytes());
+    cdh.extend_from_slice(&0u16.to_le_bytes());
+    cdh.extend_from_slice(&0u16.to_le_bytes());
+    cdh.extend_from_slice(&0u32.to_le_bytes());
+    cdh.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    cdh.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    cdh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    cdh.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+    cdh.extend_from_slice(&0u16.to_le_bytes());
+    cdh.extend_from_slice(&0u16.to_le_bytes());
+    cdh.extend_from_slice(&0u16.to_le_bytes());
+    cdh.extend_from_slice(&0u32.to_le_bytes());
+    cdh.extend_from_slice(&0u32.to_le_bytes());
+    cdh.extend_from_slice(name);
+    cdh.extend_from_slice(&extra);
+
+    let cd_off = lfh.len() as u64;
+    let mut eocd64 = Vec::new();
+    eocd64.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+    eocd64.extend_from_slice(&44u64.to_le_bytes());
+    eocd64.extend_from_slice(&45u16.to_le_bytes());
+    eocd64.extend_from_slice(&45u16.to_le_bytes());
+    eocd64.extend_from_slice(&0u32.to_le_bytes());
+    eocd64.extend_from_slice(&0u32.to_le_bytes());
+    eocd64.extend_from_slice(&1u64.to_le_bytes());
+    eocd64.extend_from_slice(&1u64.to_le_bytes());
+    eocd64.extend_from_slice(&(cdh.len() as u64).to_le_bytes());
+    eocd64.extend_from_slice(&cd_off.to_le_bytes());
+
+    let mut loc64 = Vec::new();
+    loc64.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+    loc64.extend_from_slice(&0u32.to_le_bytes());
+    loc64.extend_from_slice(&(cd_off + cdh.len() as u64).to_le_bytes());
+    loc64.extend_from_slice(&1u32.to_le_bytes());
+
+    let mut eocd = Vec::new();
+    eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+    eocd.extend_from_slice(&1u16.to_le_bytes());
+    eocd.extend_from_slice(&1u16.to_le_bytes());
+    eocd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    eocd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut data = lfh;
+    data.extend_from_slice(&cdh);
+    data.extend_from_slice(&eocd64);
+    data.extend_from_slice(&loc64);
+    data.extend_from_slice(&eocd);
+    std::fs::write(&path, data).unwrap();
+
+    let (names, files) = kindle_sender::epub_fix::read_all(&path).unwrap();
+    assert_eq!(names, vec!["test.txt"]);
+    assert!(files["test.txt"].is_empty());
+}
