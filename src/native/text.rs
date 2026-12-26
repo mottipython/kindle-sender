@@ -463,12 +463,20 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
     let mut bodies: Vec<String> = Vec::new();
     let mut titles: Vec<Option<String>> = Vec::new();
     let mut anchors: HashMap<String, usize> = HashMap::new();
+    let collect_anchors = |node: roxmltree::Node, part: usize, anchors: &mut HashMap<String, usize>| {
+        for n in node.descendants().filter(|n| n.is_element()) {
+            if let Some(id) = n.attribute("id") {
+                anchors.insert(id.to_string(), part);
+            }
+        }
+    };
     for body in root.children().filter(|c| c.has_tag_name("body")) {
         let sections: Vec<_> = body.children().filter(|c| c.has_tag_name("section")).collect();
         if sections.is_empty() {
             let mut s = String::new();
             fb.block(body, &mut s, 0);
             if !s.trim().is_empty() {
+                collect_anchors(body, bodies.len(), &mut anchors);
                 titles.push(None);
                 bodies.push(s);
             }
@@ -489,11 +497,7 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
                 })
                 .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|t| !t.is_empty());
-            for n in sec.descendants().filter(|n| n.is_element()) {
-                if let Some(id) = n.attribute("id") {
-                    anchors.insert(id.to_string(), bodies.len());
-                }
-            }
+            collect_anchors(sec, bodies.len(), &mut anchors);
             titles.push(t);
             bodies.push(s);
         }
@@ -514,4 +518,34 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
     }
     book.resources = fb.resources;
     Ok(finish(book, titles))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_fb2_links_to_sectionless_body() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("notes.fb2");
+        std::fs::write(
+            &path,
+            r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+  <description><title-info><book-title>Notes</book-title><lang>en</lang></title-info></description>
+  <body><section><title><p>Ch1</p></title><p>See <a l:href="#n1">note</a>.</p></section></body>
+  <body name="notes"><p id="n1">Footnote text.</p></body>
+</FictionBook>"##,
+        )
+        .unwrap();
+
+        let book = convert_fb2(&path).unwrap();
+        assert_eq!(book.chapters.len(), 2);
+        assert!(
+            book.chapters[0].body.contains(r#"href="chapter2.xhtml#n1""#),
+            "expected link to chapter2.xhtml#n1, got: {}",
+            book.chapters[0].body
+        );
+    }
 }
