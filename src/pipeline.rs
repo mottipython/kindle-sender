@@ -79,6 +79,51 @@ pub fn safe_filename(name: &str) -> String {
     }
 }
 
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    a == b
+}
+
+/// Chooses an `.epub` path inside `out_dir` that never overwrites `source` or prior files.
+pub fn unique_output_path(out_dir: &Path, source: &Path, clean_stem: &str) -> PathBuf {
+    let stem = if clean_stem.is_empty() {
+        source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("book")
+    } else {
+        clean_stem
+    };
+    let primary = out_dir.join(format!("{}.epub", stem));
+    if !primary.exists() && !same_existing_file(&primary, source) {
+        return primary;
+    }
+    let tag = if same_existing_file(&primary, source) {
+        "fixed"
+    } else {
+        "2"
+    };
+    let first_alt = out_dir.join(format!("{} ({}).epub", stem, tag));
+    if !first_alt.exists() && !same_existing_file(&first_alt, source) {
+        return first_alt;
+    }
+    for n in 2..=10_000 {
+        let name = if tag == "fixed" {
+            format!("{} (fixed {}).epub", stem, n)
+        } else {
+            format!("{} ({}).epub", stem, n)
+        };
+        let p = out_dir.join(name);
+        if !p.exists() && !same_existing_file(&p, source) {
+            return p;
+        }
+    }
+    primary
+}
+
 pub fn process_file<P, L, C>(path: P, cfg: &Config, log: L, cancelled: C) -> ProcessResult
 where
     P: AsRef<Path>,
@@ -192,7 +237,7 @@ where
     if cfg.keep_copy && !cfg.output_dir.is_empty() {
         let out_dir = Path::new(&cfg.output_dir);
         let _ = fs::create_dir_all(out_dir);
-        let final_path = out_dir.join(staged.file_name().unwrap());
+        let final_path = unique_output_path(out_dir, path_ref, &safe_stem);
         if fs::copy(&staged, &final_path).is_ok() {
             result.output = Some(final_path);
         }

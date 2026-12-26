@@ -236,6 +236,8 @@ struct Fb2 {
     used: HashMap<String, String>,
 }
 
+const MAX_FB2_DEPTH: usize = 200;
+
 impl Fb2 {
     fn image(&mut self, href: &str) -> Option<String> {
         let id = href.trim_start_matches('#');
@@ -254,19 +256,29 @@ impl Fb2 {
         Some(path)
     }
 
-    fn inline(&mut self, node: roxmltree::Node, out: &mut String) {
+    fn inline(&mut self, node: roxmltree::Node, out: &mut String, depth: usize) {
+        if depth >= MAX_FB2_DEPTH {
+            for n in node.descendants().filter(|n| n.is_text()) {
+                out.push_str(&esc(n.text().unwrap_or("")));
+            }
+            return;
+        }
         for c in node.children() {
             if c.is_text() {
                 out.push_str(&esc(c.text().unwrap_or("")));
             } else if c.is_element() {
                 let name = c.tag_name().name();
+                let id = c
+                    .attribute("id")
+                    .map(|i| format!(" id=\"{}\"", esc(i)))
+                    .unwrap_or_default();
                 let (open, close): (&str, &str) = match name {
-                    "emphasis" => ("<em>", "</em>"),
-                    "strong" => ("<strong>", "</strong>"),
-                    "strikethrough" => ("<s>", "</s>"),
-                    "sub" => ("<sub>", "</sub>"),
-                    "sup" => ("<sup>", "</sup>"),
-                    "code" => ("<code>", "</code>"),
+                    "emphasis" => ("em", "em"),
+                    "strong" => ("strong", "strong"),
+                    "strikethrough" => ("s", "s"),
+                    "sub" => ("sub", "sub"),
+                    "sup" => ("sup", "sup"),
+                    "code" => ("code", "code"),
                     _ => ("", ""),
                 };
                 match name {
@@ -277,11 +289,15 @@ impl Fb2 {
                             .map(|a| a.value())
                             .unwrap_or("");
                         if href.starts_with('#') || href.starts_with("http") {
-                            out.push_str(&format!("<a href=\"{}\">", esc(href)));
-                            self.inline(c, out);
+                            out.push_str(&format!("<a{} href=\"{}\">", id, esc(href)));
+                            self.inline(c, out, depth + 1);
                             out.push_str("</a>");
+                        } else if !id.is_empty() {
+                            out.push_str(&format!("<span{}>", id));
+                            self.inline(c, out, depth + 1);
+                            out.push_str("</span>");
                         } else {
-                            self.inline(c, out);
+                            self.inline(c, out, depth + 1);
                         }
                     }
                     "image" => {
@@ -291,13 +307,21 @@ impl Fb2 {
                             .map(|a| a.value())
                             .unwrap_or("");
                         if let Some(p) = self.image(href) {
-                            out.push_str(&format!("<img src=\"{}\" alt=\"\"/>", p));
+                            out.push_str(&format!("<img{} src=\"{}\" alt=\"\"/>", id, p));
                         }
                     }
                     _ => {
-                        out.push_str(open);
-                        self.inline(c, out);
-                        out.push_str(close);
+                        if !open.is_empty() {
+                            out.push_str(&format!("<{}{}>", open, id));
+                            self.inline(c, out, depth + 1);
+                            out.push_str(&format!("</{}>", close));
+                        } else if !id.is_empty() {
+                            out.push_str(&format!("<span{}>", id));
+                            self.inline(c, out, depth + 1);
+                            out.push_str("</span>");
+                        } else {
+                            self.inline(c, out, depth + 1);
+                        }
                     }
                 }
             }
@@ -305,63 +329,120 @@ impl Fb2 {
     }
 
     fn block(&mut self, node: roxmltree::Node, out: &mut String, depth: usize) {
-        for c in node.children().filter(|c| c.is_element()) {
-            let id = c
-                .attribute("id")
-                .map(|i| format!(" id=\"{}\"", esc(i)))
-                .unwrap_or_default();
-            match c.tag_name().name() {
-                "title" => {
-                    let level = (depth + 1).min(5);
-                    out.push_str(&format!("<h{}{}>", level, id));
-                    let mut first = true;
-                    for p in c.children().filter(|p| p.is_element()) {
-                        if !first {
-                            out.push_str("<br/>");
-                        }
-                        first = false;
-                        self.inline(p, out);
-                    }
-                    out.push_str(&format!("</h{}>\n", level));
-                }
-                "subtitle" => {
-                    out.push_str(&format!("<h4{}>", id));
-                    self.inline(c, out);
-                    out.push_str("</h4>\n");
-                }
-                "p" | "text-author" => {
-                    out.push_str(&format!("<p{}>", id));
-                    self.inline(c, out);
-                    out.push_str("</p>\n");
-                }
-                "v" => {
-                    out.push_str(&format!("<p{}>", id));
-                    self.inline(c, out);
-                    out.push_str("</p>\n");
-                }
-                "empty-line" => out.push_str("<p><br/></p>\n"),
-                "image" => {
-                    let href = c
-                        .attributes()
-                        .find(|a| a.name() == "href")
-                        .map(|a| a.value())
-                        .unwrap_or("");
-                    if let Some(p) = self.image(href) {
-                        out.push_str(&format!("<div{}><img src=\"{}\" alt=\"\"/></div>\n", id, p));
-                    }
-                }
-                "epigraph" | "cite" => {
-                    out.push_str(&format!("<blockquote{}>\n", id));
-                    self.block(c, out, depth);
-                    out.push_str("</blockquote>\n");
-                }
-                "poem" | "stanza" | "section" => {
-                    out.push_str(&format!("<div{}>\n", id));
-                    self.block(c, out, depth + 1);
-                    out.push_str("</div>\n");
-                }
-                _ => {}
+        if depth >= MAX_FB2_DEPTH {
+            let text: String = node
+                .descendants()
+                .filter(|n| n.is_text())
+                .map(|n| n.text().unwrap_or(""))
+                .collect();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push_str(&format!("<p>{}</p>\n", esc(trimmed)));
             }
+            return;
+        }
+        for c in node.children().filter(|c| c.is_element()) {
+            self.block_element(c, out, depth);
+        }
+    }
+
+    fn block_element(&mut self, c: roxmltree::Node, out: &mut String, depth: usize) {
+        if depth >= MAX_FB2_DEPTH {
+            return;
+        }
+        let id = c
+            .attribute("id")
+            .map(|i| format!(" id=\"{}\"", esc(i)))
+            .unwrap_or_default();
+        match c.tag_name().name() {
+            "title" => {
+                let level = (depth + 1).min(5);
+                out.push_str(&format!("<h{}{}>", level, id));
+                let mut first = true;
+                for p in c.children().filter(|p| p.is_element()) {
+                    if !first {
+                        out.push_str("<br/>");
+                    }
+                    first = false;
+                    self.inline(p, out, depth + 1);
+                }
+                out.push_str(&format!("</h{}>\n", level));
+            }
+            "subtitle" => {
+                out.push_str(&format!("<h4{}>", id));
+                self.inline(c, out, depth + 1);
+                out.push_str("</h4>\n");
+            }
+            "p" | "text-author" => {
+                out.push_str(&format!("<p{}>", id));
+                self.inline(c, out, depth + 1);
+                out.push_str("</p>\n");
+            }
+            "v" => {
+                out.push_str(&format!("<p{}>", id));
+                self.inline(c, out, depth + 1);
+                out.push_str("</p>\n");
+            }
+            "empty-line" => out.push_str("<p><br/></p>\n"),
+            "image" => {
+                let href = c
+                    .attributes()
+                    .find(|a| a.name() == "href")
+                    .map(|a| a.value())
+                    .unwrap_or("");
+                if let Some(p) = self.image(href) {
+                    out.push_str(&format!("<div{}><img src=\"{}\" alt=\"\"/></div>\n", id, p));
+                }
+            }
+            "epigraph" | "cite" => {
+                out.push_str(&format!("<blockquote{}>\n", id));
+                self.block(c, out, depth + 1);
+                out.push_str("</blockquote>\n");
+            }
+            "annotation" => {
+                out.push_str(&format!("<div class=\"annotation\"{}>\n", id));
+                self.block(c, out, depth + 1);
+                out.push_str("</div>\n");
+            }
+            "table" => {
+                out.push_str(&format!("<table{}>\n", id));
+                for tr in c.children().filter(|n| n.is_element() && n.has_tag_name("tr")) {
+                    let tr_id = tr
+                        .attribute("id")
+                        .map(|i| format!(" id=\"{}\"", esc(i)))
+                        .unwrap_or_default();
+                    out.push_str(&format!("<tr{}>", tr_id));
+                    for cell in tr
+                        .children()
+                        .filter(|n| n.is_element() && (n.has_tag_name("th") || n.has_tag_name("td")))
+                    {
+                        let tag = cell.tag_name().name();
+                        let cid = cell
+                            .attribute("id")
+                            .map(|i| format!(" id=\"{}\"", esc(i)))
+                            .unwrap_or_default();
+                        let colspan = cell
+                            .attribute("colspan")
+                            .map(|v| format!(" colspan=\"{}\"", esc(v)))
+                            .unwrap_or_default();
+                        let rowspan = cell
+                            .attribute("rowspan")
+                            .map(|v| format!(" rowspan=\"{}\"", esc(v)))
+                            .unwrap_or_default();
+                        out.push_str(&format!("<{}{}{}{}>", tag, cid, colspan, rowspan));
+                        self.inline(cell, out, depth + 1);
+                        out.push_str(&format!("</{}>", tag));
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</table>\n");
+            }
+            "poem" | "stanza" | "section" => {
+                out.push_str(&format!("<div{}>\n", id));
+                self.block(c, out, depth + 1);
+                out.push_str("</div>\n");
+            }
+            _ => {}
         }
     }
 
@@ -463,19 +544,44 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
     let mut bodies: Vec<String> = Vec::new();
     let mut titles: Vec<Option<String>> = Vec::new();
     let mut anchors: HashMap<String, usize> = HashMap::new();
+    let collect_anchors = |node: roxmltree::Node, part: usize, anchors: &mut HashMap<String, usize>| {
+        for n in node.descendants().filter(|n| n.is_element()) {
+            if let Some(id) = n.attribute("id") {
+                anchors.insert(id.to_string(), part);
+            }
+        }
+    };
     for body in root.children().filter(|c| c.has_tag_name("body")) {
         let sections: Vec<_> = body.children().filter(|c| c.has_tag_name("section")).collect();
         if sections.is_empty() {
             let mut s = String::new();
             fb.block(body, &mut s, 0);
             if !s.trim().is_empty() {
+                collect_anchors(body, bodies.len(), &mut anchors);
                 titles.push(None);
                 bodies.push(s);
             }
             continue;
         }
+        let mut preamble = String::new();
+        for child in body.children().filter(|c| c.is_element() && !c.has_tag_name("section")) {
+            fb.block_element(child, &mut preamble, 0);
+        }
+        let mut preamble = Some((preamble, body));
         for sec in sections {
             let mut s = String::new();
+            let part_idx = bodies.len();
+            if let Some((pre, parent_body)) = preamble.take() {
+                if !pre.trim().is_empty() {
+                    s.push_str(&pre);
+                    for child in parent_body
+                        .children()
+                        .filter(|c| c.is_element() && !c.has_tag_name("section"))
+                    {
+                        collect_anchors(child, part_idx, &mut anchors);
+                    }
+                }
+            }
             fb.block_single(sec, &mut s);
             let t = sec
                 .children()
@@ -489,11 +595,7 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
                 })
                 .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|t| !t.is_empty());
-            for n in sec.descendants().filter(|n| n.is_element()) {
-                if let Some(id) = n.attribute("id") {
-                    anchors.insert(id.to_string(), bodies.len());
-                }
-            }
+            collect_anchors(sec, part_idx, &mut anchors);
             titles.push(t);
             bodies.push(s);
         }
@@ -514,4 +616,56 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
     }
     book.resources = fb.resources;
     Ok(finish(book, titles))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_fb2_links_to_sectionless_body() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("notes.fb2");
+        std::fs::write(
+            &path,
+            r##"<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+  <description><title-info><book-title>Notes</book-title><lang>en</lang></title-info></description>
+  <body><section><title><p>Ch1</p></title><p>See <a l:href="#n1">note</a>.</p></section></body>
+  <body name="notes"><p id="n1">Footnote text.</p></body>
+</FictionBook>"##,
+        )
+        .unwrap();
+
+        let book = convert_fb2(&path).unwrap();
+        assert_eq!(book.chapters.len(), 2);
+        assert!(
+            book.chapters[0].body.contains(r#"href="chapter2.xhtml#n1""#),
+            "expected link to chapter2.xhtml#n1, got: {}",
+            book.chapters[0].body
+        );
+    }
+
+    #[test]
+    fn test_fb2_deep_nesting_does_not_overflow_stack() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("deep.fb2");
+        let depth = 50_000;
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><FictionBook><description><title-info><book-title>Deep</book-title></title-info></description><body>",
+        );
+        for _ in 0..depth {
+            xml.push_str("<section>");
+        }
+        xml.push_str("<p>hello</p>");
+        for _ in 0..depth {
+            xml.push_str("</section>");
+        }
+        xml.push_str("</body></FictionBook>");
+        std::fs::write(&path, xml).unwrap();
+
+        let book = convert_fb2(&path).unwrap();
+        assert!(book.chapters[0].body.contains("hello"));
+    }
 }

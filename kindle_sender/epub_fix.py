@@ -15,22 +15,31 @@ Four fixes, all applied in-memory then repacked atomically:
 
 from __future__ import annotations
 
+import codecs
+import html
 import os
 import posixpath
 import re
 import shutil
 import tempfile
+import unicodedata
+from urllib.parse import unquote
 import zipfile
 
 XHTML_EXT = (".xhtml", ".html", ".htm", ".xht")
+MAX_UNPACKED_BYTES = 1024 * 1024 * 1024
 
 # Matches an XML declaration at the very start of the document.
 _XML_DECL = re.compile(r"^\s*<\?xml[^>]*\?>", re.IGNORECASE)
 _XML_DECL_ENCODING = re.compile(r'encoding\s*=\s*["\'][^"\']*["\']', re.IGNORECASE)
 _BODY_ID = re.compile(r"<body\b[^>]*\bid\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 _HREF = re.compile(r"""(href\s*=\s*)(["'])([^"']+)(\2)""", re.IGNORECASE)
-_IMG_TAG = re.compile(r"<img\b[^>]*?/?>", re.IGNORECASE | re.DOTALL)
-_IMG_SRC = re.compile(r"""\bsrc\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+_IMG_OR_COMMENT = re.compile(
+    r"""<!--.*?-->|<img\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.IGNORECASE | re.DOTALL
+)
+_IMG_SRC = re.compile(r"""(?:^|\s)src\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+_UNQUOTED_SRC = re.compile(r"""\ssrc\s*=\s*[^\s"'>]""", re.IGNORECASE)
+_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 _DC_LANGUAGE = re.compile(
     r"<(dc:language|language)\b([^>]*)>(.*?)</\1>", re.IGNORECASE | re.DOTALL
 )
@@ -50,16 +59,88 @@ def _read_all(path):
         if bad is not None:
             raise EpubFixError(f"corrupt entry in archive: {bad}")
         names = zf.namelist()
-        return names, {n: zf.read(n) for n in names}
+        files = {}
+        total = 0
+        for n in names:
+            remaining = MAX_UNPACKED_BYTES - total
+            chunks = []
+            entry_bytes = 0
+            with zf.open(n, "r") as fp:
+                while True:
+                    chunk = fp.read(min(65536, remaining - entry_bytes + 1))
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    if entry_bytes > remaining:
+                        raise EpubFixError("unpacked EPUB exceeds maximum allowed size")
+                    chunks.append(chunk)
+            total += entry_bytes
+            files[n] = b"".join(chunks)
+        return names, files
+
+
+_DECLARED_ENCODING = re.compile(
+    rb"""<\?xml[^>]*\bencoding\s*=\s*["']([^"']+)["']|<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)""",
+    re.IGNORECASE,
+)
+
+
+def _mostly_utf8(data):
+    stray = []
+
+    def _cp1252_byte(exc):
+        stray.append(exc.start)
+        return exc.object[exc.start : exc.start + 1].decode("cp1252", "replace"), exc.start + 1
+
+    codecs.register_error("epub-stray-byte", _cp1252_byte)
+    text = data.decode("utf-8-sig", "epub-stray-byte")
+    non_ascii = sum(1 for ch in text if ch > "\x7f") - len(stray)
+    return text if non_ascii > len(stray) else None
 
 
 def _decode(data):
-    for enc in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", "replace").lstrip("\ufeff"), "utf-16"
+    if data.startswith(b"<\0"):
+        return data.decode("utf-16-le", "replace").lstrip("\ufeff"), "utf-16-le"
+    if data.startswith(b"\0<"):
+        return data.decode("utf-16-be", "replace").lstrip("\ufeff"), "utf-16-be"
+    try:
+        return data.decode("utf-8-sig").lstrip("\ufeff"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+
+    decl = _DECLARED_ENCODING.search(data)
+    decl_enc = None
+    if decl:
+        enc_bytes = decl.group(1) or decl.group(2)
+        enc_name = enc_bytes.decode("ascii", "ignore").strip()
         try:
-            return data.decode(enc), enc
-        except UnicodeDecodeError:
+            canonical = codecs.lookup(enc_name).name
+            if not canonical.startswith(("utf-16", "utf-32")):
+                decl_enc = canonical
+        except LookupError:
+            pass
+
+    if decl_enc in (None, "utf-8"):
+        text = _mostly_utf8(data)
+        if text is not None:
+            return text.lstrip("\ufeff"), "utf-8"
+
+    for enc in filter(None, (decl_enc, "cp1252", "latin-1")):
+        try:
+            return data.decode(enc).lstrip("\ufeff"), enc
+        except (UnicodeDecodeError, LookupError):
             continue
-    return data.decode("latin-1", "replace"), "latin-1"
+    return data.decode("latin-1", "replace").lstrip("\ufeff"), "latin-1"
+
+
+def _encode_xml_utf8(text):
+    decl = _XML_DECL.match(text)
+    if decl and _XML_DECL_ENCODING.search(decl.group(0)):
+        fixed = _XML_DECL_ENCODING.sub('encoding="utf-8"', decl.group(0), count=1)
+        text = fixed + text[decl.end():]
+    return text.encode("utf-8")
 
 
 def _opf_path(files):
@@ -81,7 +162,8 @@ def _fix_encoding(files, changes):
     for name in list(files):
         if not name.lower().endswith(XHTML_EXT):
             continue
-        text, _ = _decode(files[name])
+        raw_text, enc = _decode(files[name])
+        text = raw_text.lstrip("\ufeff")
         decl = _XML_DECL.match(text)
         if decl is None:
             files[name] = ('<?xml version="1.0" encoding="utf-8"?>\n' + text).encode("utf-8")
@@ -90,6 +172,16 @@ def _fix_encoding(files, changes):
             fixed = decl.group(0).rstrip()[:-2].rstrip() + ' encoding="utf-8"?>'
             files[name] = (fixed + text[decl.end():]).encode("utf-8")
             changes.append(f"encoding: added utf-8 to declaration in {name}")
+        elif enc not in ("utf-8", "utf-8-sig"):
+            fixed = _XML_DECL_ENCODING.sub('encoding="utf-8"', decl.group(0), count=1)
+            files[name] = (fixed + text[decl.end():]).encode("utf-8")
+            changes.append(f"encoding: normalized {enc} to utf-8 in {name}")
+        else:
+            enc_attr = _XML_DECL_ENCODING.search(decl.group(0))
+            if enc_attr and "utf-8" not in enc_attr.group(0).lower():
+                fixed = _XML_DECL_ENCODING.sub('encoding="utf-8"', decl.group(0), count=1)
+                files[name] = (fixed + text[decl.end():]).encode("utf-8")
+                changes.append(f"encoding: normalized declaration to utf-8 in {name}")
 
 
 def _fix_language(files, changes, default_lang="en"):
@@ -103,7 +195,7 @@ def _fix_language(files, changes, default_lang="en"):
         if current.lower() in _BAD_LANGS or not _LANG_CODE.match(current):
             new = f"<{m.group(1)}{m.group(2)}>{default_lang}</{m.group(1)}>"
             text = text[: m.start()] + new + text[m.end():]
-            files[opf] = text.encode("utf-8")
+            files[opf] = _encode_xml_utf8(text)
             changes.append(f"language: {current!r} -> {default_lang!r}")
         return
     # No language element at all — insert one right after <metadata>.
@@ -114,13 +206,29 @@ def _fix_language(files, changes, default_lang="en"):
             + f"\n    <dc:language>{default_lang}</dc:language>"
             + text[meta.end():]
         )
-        files[opf] = text.encode("utf-8")
+        files[opf] = _encode_xml_utf8(text)
         changes.append(f"language: missing -> {default_lang!r}")
+
+
+def _same_file(name):
+    return unicodedata.normalize("NFC", name.replace("\\", "/")).casefold()
+
+
+def _candidate_paths(base, raw):
+    unescaped = html.unescape(raw)
+    candidates = []
+    for link in (raw, unescaped, unquote(unescaped)):
+        for variant in (link, re.split("[?#]", link)[0]):
+            norm = posixpath.normpath(posixpath.join(base, variant.replace("\\", "/"))).lstrip("/")
+            if norm not in candidates:
+                candidates.append(norm)
+    return candidates
 
 
 def _fix_body_id_links(files, changes):
     # Collect every id that sits on a <body> tag, keyed by archive path.
     body_ids = {}
+    folded = {_same_file(n): n for n in files}
     for name in files:
         if not name.lower().endswith(XHTML_EXT):
             continue
@@ -140,23 +248,28 @@ def _fix_body_id_links(files, changes):
 
         def repl(match):
             href = match.group(3)
-            if "#" not in href or href.startswith(("http:", "https:", "mailto:")):
+            if "#" not in href or href.lower().startswith(("http:", "https:", "mailto:")):
                 return match.group(0)
             target, _, frag = href.partition("#")
-            resolved = posixpath.normpath(posixpath.join(base, target)) if target else name
-            if body_ids.get(resolved) != frag:
+            if target:
+                candidates = _candidate_paths(base, target)
+                resolved = [folded.get(_same_file(c), c) for c in candidates]
+                if not any(body_ids.get(c) == frag for c in resolved):
+                    return match.group(0)
+            elif body_ids.get(name) != frag:
                 return match.group(0)
             hits.append(href)
             return f"{match.group(1)}{match.group(2)}{target or ''}{match.group(4)}"
 
         new_text = _HREF.sub(repl, text)
         if hits:
-            files[name] = new_text.encode("utf-8")
+            files[name] = _encode_xml_utf8(new_text)
             changes.append(f"body-id: stripped {len(hits)} link fragment(s) in {name}")
 
 
 def _fix_stray_images(files, changes):
     present = set(files)
+    folded = {_same_file(n) for n in files}
     for name in list(files):
         if not name.lower().endswith(XHTML_EXT):
             continue
@@ -166,20 +279,22 @@ def _fix_stray_images(files, changes):
 
         def repl(match):
             tag = match.group(0)
+            if tag.startswith("<!--"):
+                return tag
             src_match = _IMG_SRC.search(tag)
-            src = src_match.group(1).strip() if src_match else ""
-            if src.startswith(("http:", "https:", "data:")):
+            src = (src_match.group(1) or src_match.group(2) or "").strip() if src_match else ""
+            if _SCHEME.match(src) or (not src_match and _UNQUOTED_SRC.search(tag)):
                 return tag
             if src:
-                resolved = posixpath.normpath(posixpath.join(base, src.split("#")[0]))
-                if resolved in present:
-                    return tag
+                for c in _candidate_paths(base, src):
+                    if c in present or _same_file(c) in folded:
+                        return tag
             removed.append(src)
             return ""
 
-        new_text = _IMG_TAG.sub(repl, text)
+        new_text = _IMG_OR_COMMENT.sub(repl, text)
         if removed:
-            files[name] = new_text.encode("utf-8")
+            files[name] = _encode_xml_utf8(new_text)
             changes.append(f"stray-img: removed {len(removed)} broken <img> in {name}")
 
 

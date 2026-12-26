@@ -385,12 +385,21 @@ struct OpenLibraryResponse {
 }
 
 pub fn search_openlibrary_cover(title: &str, author: Option<&str>) -> Option<String> {
+    search_openlibrary_cover_at(OPEN_LIBRARY, COVER_URL, title, author)
+}
+
+fn search_openlibrary_cover_at(
+    search_url: &str,
+    cover_url_template: &str,
+    title: &str,
+    author: Option<&str>,
+) -> Option<String> {
     let mut query = vec![("title", title), ("limit", "5")];
     if let Some(a) = author {
         query.push(("author", a));
     }
 
-    let resp = ureq::get(OPEN_LIBRARY)
+    let resp = ureq::get(search_url)
         .set("User-Agent", USER_AGENT)
         .query_pairs(query)
         .timeout(std::time::Duration::from_secs(15))
@@ -401,6 +410,17 @@ pub fn search_openlibrary_cover(title: &str, author: Option<&str>) -> Option<Str
     let docs = ol_data.docs?;
 
     let word_re = Regex::new(r"\w+").unwrap();
+    let title_words = |s: &str| -> Vec<String> {
+        let mut w: Vec<String> = word_re
+            .find_iter(&s.to_lowercase())
+            .map(|m| m.as_str().to_string())
+            .collect();
+        if matches!(w.first().map(String::as_str), Some("the" | "a" | "an")) && w.len() > 1 {
+            w.remove(0);
+        }
+        w
+    };
+    let want_exact = title_words(title);
     let want: HashSet<String> = word_re
         .find_iter(&title.to_lowercase())
         .map(|m| m.as_str().to_string())
@@ -418,42 +438,66 @@ pub fn search_openlibrary_cover(title: &str, author: Option<&str>) -> Option<Str
         };
 
         let doc_title = doc.title.unwrap_or_default().to_lowercase();
-        let got: HashSet<String> = word_re
-            .find_iter(&doc_title)
-            .map(|m| m.as_str().to_string())
-            .filter(|w| w.len() > 2)
-            .collect();
-
-        if !want.is_empty() && want.is_disjoint(&got) {
-            continue;
-        }
-
         if let Some(ref sur) = surname {
+            let got: HashSet<String> = word_re
+                .find_iter(&doc_title)
+                .map(|m| m.as_str().to_string())
+                .filter(|w| w.len() > 2)
+                .collect();
+            if !want.is_empty() && want.is_disjoint(&got) {
+                continue;
+            }
             let authors = doc.author_name.unwrap_or_default().join(" ").to_lowercase();
             if !authors.contains(sur) {
                 continue;
             }
+        } else {
+            // Without an author, require near-exact title match so personal docs
+            // never get an unrelated cover from a single shared word.
+            let got_exact = title_words(&doc_title);
+            if want_exact.is_empty() || got_exact != want_exact {
+                continue;
+            }
         }
 
-        return Some(COVER_URL.replace("{cover_id}", &cover_id.to_string()));
+        return Some(cover_url_template.replace("{cover_id}", &cover_id.to_string()));
     }
 
     None
 }
 
+fn usable_cover_author(author: &str) -> Option<&str> {
+    let trimmed = author.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_lowercase().as_str(),
+            "unknown" | "unknown author" | "anonymous" | "calibre"
+        )
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 pub fn fetch_cover<P: AsRef<Path>>(epub_path: P) -> Result<Vec<String>, ToolError> {
-    let meta = read_metadata(epub_path.as_ref())?;
+    fetch_cover_from(epub_path.as_ref(), OPEN_LIBRARY, COVER_URL)
+}
+
+fn fetch_cover_from(epub_path: &Path, search_url: &str, cover_url_template: &str) -> Result<Vec<String>, ToolError> {
+    let meta = read_metadata(epub_path)?;
     let title = meta.get("title").map(|s| s.as_str()).unwrap_or("");
     let bracket_re = Regex::new(r"\s*\[[^\]]*\]\s*$").unwrap();
     let author = meta
         .get("author(s)")
-        .map(|s| bracket_re.replace(s, "").trim().to_string());
+        .map(|s| bracket_re.replace(s, "").trim().to_string())
+        .and_then(|s| usable_cover_author(&s).map(str::to_string));
 
     if title.is_empty() || title.eq_ignore_ascii_case("unknown") {
         return Ok(Vec::new());
     }
 
-    let url = match search_openlibrary_cover(title, author.as_deref()) {
+    let url = match search_openlibrary_cover_at(search_url, cover_url_template, title, author.as_deref()) {
         Some(u) => u,
         None => return Ok(Vec::new()),
     };
@@ -473,7 +517,7 @@ pub fn fetch_cover<P: AsRef<Path>>(epub_path: P) -> Result<Vec<String>, ToolErro
         return Ok(Vec::new());
     }
 
-    epub_meta::set_cover(epub_path.as_ref(), &data).map_err(|e| ToolError::Failed(e.to_string()))?;
+    epub_meta::set_cover(epub_path, &data).map_err(|e| ToolError::Failed(e.to_string()))?;
 
     Ok(vec![format!("cover: fetched from Open Library for {:?}", title)])
 }
@@ -502,5 +546,91 @@ mod tests {
         assert_eq!(sort_name("Terry Pratchett"), "Pratchett, Terry");
         assert_eq!(sort_name("H. G. Wells"), "Wells, H. G.");
         assert_eq!(sort_name("Plato"), "Plato");
+    }
+
+    #[test]
+    fn test_fetch_cover_ignores_placeholder_unknown_author() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("Mort.txt");
+        std::fs::write(&txt, "Death came for Mort.").unwrap();
+        let epub = dir.path().join("Mort.epub");
+        crate::native::convert(&txt, &epub, ".txt").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 2048];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /search.json") {
+                    let has_author = req.contains("author=");
+                    let body = if has_author {
+                        r#"{"docs":[]}"#
+                    } else {
+                        r#"{"docs":[{"title":"Mort","author_name":["Terry Pratchett"],"cover_i":123}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                    if has_author {
+                        break;
+                    }
+                } else if req.starts_with("GET /cover/123.jpg") {
+                    let mut img = b"\xFF\xD8\xFF\xE0".to_vec();
+                    img.resize(3500, 0);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        img.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&img);
+                }
+            }
+        });
+
+        let search_url = format!("http://{}/search.json", addr);
+        let cover_tmpl = format!("http://{}/cover/{{cover_id}}.jpg", addr);
+        let changes = fetch_cover_from(&epub, &search_url, &cover_tmpl).unwrap();
+        let _ = handle.join();
+        assert_eq!(
+            changes.len(),
+            1,
+            "expected cover to be fetched when author is placeholder Unknown"
+        );
+    }
+
+    #[test]
+    fn k4_authorless_cover_lookup_requires_near_exact_title() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let body = r#"{"docs":[{"title":"The Art of War","author_name":["Sun Tzu"],"cover_i":123}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        });
+
+        let url = format!("http://{}/search.json", addr);
+        let got = search_openlibrary_cover_at(&url, "http://covers/{cover_id}.jpg", "The Art of Cooking", None);
+        handle.join().unwrap();
+        assert!(
+            got.is_none(),
+            "expected None for unrelated authorless match, got {:?}",
+            got
+        );
     }
 }

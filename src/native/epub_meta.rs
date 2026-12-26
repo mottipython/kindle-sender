@@ -6,7 +6,7 @@ use regex::Regex;
 
 use super::epub_writer::{esc, sniff_image};
 use super::NativeError;
-use crate::epub_fix::{decode_text, find_opf_path, read_all, repack};
+use crate::epub_fix::{decode_text, encode_xml_utf8, find_opf_path, read_all, repack};
 
 #[derive(Debug, Default, Clone)]
 pub struct Meta {
@@ -53,7 +53,7 @@ fn save(
     opf_path: &str,
     opf: String,
 ) -> Result<(), NativeError> {
-    files.insert(opf_path.to_string(), opf.into_bytes());
+    files.insert(opf_path.to_string(), encode_xml_utf8(&opf));
     let tmp = path.with_extension("epub.tmp");
     repack(names, &files, &tmp).map_err(|e| NativeError::Corrupt(e.to_string()))?;
     std::fs::rename(&tmp, path)?;
