@@ -240,7 +240,7 @@ fn raw_text(pdb: &Pdb, start: usize, h: &Header) -> Result<Vec<u8>, NativeError>
     if h.compression != 1 && h.compression != 2 {
         return Err(NativeError::Unsupported("this MOBI uses HUFF/CDIC compression".into()));
     }
-    let mut out = Vec::with_capacity(h.text_len as usize);
+    let mut out = Vec::with_capacity((h.text_len as usize).min(1024 * 1024));
     for i in 1..=h.rec_count as usize {
         if start + i >= pdb.len() {
             break;
@@ -1128,5 +1128,26 @@ mod tests {
             "expected clamped offset to resolve to #late, got: {}",
             book.chapters[0].body
         );
+    }
+
+    #[test]
+    fn test_mobi_bogus_text_len_does_not_oom() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bogus_len.mobi");
+        let mut rec0 = vec![0u8; 0x84];
+        rec0[0..2].copy_from_slice(&1u16.to_be_bytes());
+        rec0[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&0x74u32.to_be_bytes());
+        rec0[28..32].copy_from_slice(&65001u32.to_be_bytes());
+        rec0[36..40].copy_from_slice(&6u32.to_be_bytes());
+
+        let mut out = vec![0u8; 78 + 8];
+        out[76..78].copy_from_slice(&1u16.to_be_bytes());
+        out[78..82].copy_from_slice(&((78 + 8) as u32).to_be_bytes());
+        out.extend_from_slice(&rec0);
+        std::fs::write(&path, out).unwrap();
+
+        assert!(matches!(convert(&path), Err(NativeError::Corrupt(_))));
     }
 }
