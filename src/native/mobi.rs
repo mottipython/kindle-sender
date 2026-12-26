@@ -854,7 +854,7 @@ fn kf8(
         let &(part, at) = frag_pos.get(fid)?;
         let s = strings.get(part)?;
         // Offsets were measured before link/resource rewriting; clamp to stay inside the part.
-        let mut npos = (at + off).min(s.len());
+        let mut npos = at.saturating_add(off).min(s.len());
         while !s.is_char_boundary(npos) {
             npos -= 1;
         }
@@ -989,4 +989,144 @@ fn palmdoc(path: &Path, pdb: &Pdb) -> Result<Book, NativeError> {
         return corrupt("the book has no text");
     }
     Ok(super::text::book_from_paragraphs(title, paras))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn build_minimal_kf8(skel: &[u8], frag0: &[u8], frag1: &[u8]) -> Vec<u8> {
+        let mut text = Vec::new();
+        let skel_pos = 0usize;
+        text.extend_from_slice(skel);
+        let frag0_pos = text.len();
+        text.extend_from_slice(frag0);
+        let frag1_pos = text.len();
+        text.extend_from_slice(frag1);
+
+        let mut fdst = Vec::new();
+        fdst.extend_from_slice(b"FDST");
+        fdst.extend_from_slice(&12u32.to_be_bytes());
+        fdst.extend_from_slice(&1u32.to_be_bytes());
+        fdst.extend_from_slice(&0u32.to_be_bytes());
+        fdst.extend_from_slice(&(text.len() as u32).to_be_bytes());
+
+        let make_indx = |records: &[Vec<u8>], tagx: &[u8]| -> Vec<Vec<u8>> {
+            let mut head = vec![0u8; 64];
+            head[0..4].copy_from_slice(b"INDX");
+            head[4..8].copy_from_slice(&64u32.to_be_bytes());
+            head[24..28].copy_from_slice(&(records.len() as u32).to_be_bytes());
+            head.extend_from_slice(tagx);
+            let mut out = vec![head];
+            out.extend_from_slice(records);
+            out
+        };
+
+        let mut tagx_skel = Vec::new();
+        tagx_skel.extend_from_slice(b"TAGX");
+        tagx_skel.extend_from_slice(&24u32.to_be_bytes());
+        tagx_skel.extend_from_slice(&1u32.to_be_bytes());
+        tagx_skel.extend_from_slice(&[1, 1, 0x01, 0]);
+        tagx_skel.extend_from_slice(&[6, 2, 0x02, 0]);
+        tagx_skel.extend_from_slice(&[0, 0, 0, 1]);
+
+        let mut skel_rec = vec![0u8; 32];
+        skel_rec[0..4].copy_from_slice(b"INDX");
+        let mut entry = Vec::new();
+        entry.push(4);
+        entry.extend_from_slice(b"SKEL");
+        entry.push(0x03);
+        entry.push(0x80 | 2); // count = 2 fragments
+        entry.push(0x80 | (skel_pos as u8));
+        entry.push(0x80 | (skel.len() as u8));
+        let entry_start = 32usize;
+        skel_rec.extend_from_slice(&entry);
+        let idxt = skel_rec.len();
+        skel_rec[20..24].copy_from_slice(&(idxt as u32).to_be_bytes());
+        skel_rec[24..28].copy_from_slice(&1u32.to_be_bytes());
+        skel_rec.extend_from_slice(b"IDXT");
+        skel_rec.extend_from_slice(&(entry_start as u16).to_be_bytes());
+
+        let mut tagx_frag = Vec::new();
+        tagx_frag.extend_from_slice(b"TAGX");
+        tagx_frag.extend_from_slice(&20u32.to_be_bytes());
+        tagx_frag.extend_from_slice(&1u32.to_be_bytes());
+        tagx_frag.extend_from_slice(&[6, 2, 0x01, 0]);
+        tagx_frag.extend_from_slice(&[0, 0, 0, 1]);
+
+        let mut frag_rec = vec![0u8; 32];
+        frag_rec[0..4].copy_from_slice(b"INDX");
+        let mut offsets = Vec::new();
+        let insert0 = skel.iter().position(|&b| b == b'>').unwrap_or(0) + 1;
+        for (ins, flen) in [(insert0, frag0.len()), (insert0 + frag0.len(), frag1.len())] {
+            offsets.push(frag_rec.len() as u16);
+            let k = format!("{:010}", ins);
+            frag_rec.push(k.len() as u8);
+            frag_rec.extend_from_slice(k.as_bytes());
+            frag_rec.push(0x01);
+            // vwi encode flen (< 128) and dummy 0
+            frag_rec.push(0x80);
+            frag_rec.push(0x80 | (flen as u8));
+        }
+        let fidxt = frag_rec.len();
+        frag_rec[20..24].copy_from_slice(&(fidxt as u32).to_be_bytes());
+        frag_rec[24..28].copy_from_slice(&2u32.to_be_bytes());
+        frag_rec.extend_from_slice(b"IDXT");
+        for off in offsets {
+            frag_rec.extend_from_slice(&off.to_be_bytes());
+        }
+        let _ = (frag0_pos, frag1_pos);
+
+        let skel_recs = make_indx(&[skel_rec], &tagx_skel);
+        let frag_recs = make_indx(&[frag_rec], &tagx_frag);
+
+        // Build PDB records: [0]=header, [1]=text, [2]=fdst, [3..]=skel, [..]=frag
+        let skel_idx = 3u32;
+        let chunk_idx = skel_idx + skel_recs.len() as u32;
+        let mut rec0 = vec![0u8; 16 + 0x108];
+        rec0[0..2].copy_from_slice(&1u16.to_be_bytes()); // no compression
+        rec0[4..8].copy_from_slice(&(text.len() as u32).to_be_bytes());
+        rec0[8..10].copy_from_slice(&1u16.to_be_bytes()); // rec_count = 1
+        rec0[16..20].copy_from_slice(b"MOBI");
+        rec0[20..24].copy_from_slice(&0x108u32.to_be_bytes());
+        rec0[28..32].copy_from_slice(&65001u32.to_be_bytes());
+        rec0[36..40].copy_from_slice(&8u32.to_be_bytes());
+        rec0[0xC0..0xC4].copy_from_slice(&2u32.to_be_bytes());
+        rec0[0xF8..0xFC].copy_from_slice(&chunk_idx.to_be_bytes());
+        rec0[0xFC..0x100].copy_from_slice(&skel_idx.to_be_bytes());
+
+        let mut records = vec![rec0, text, fdst];
+        records.extend(skel_recs);
+        records.extend(frag_recs);
+
+        let mut out = vec![0u8; 78 + records.len() * 8];
+        out[76..78].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        let mut off = out.len();
+        for (i, r) in records.iter().enumerate() {
+            out[78 + i * 8..78 + i * 8 + 4].copy_from_slice(&(off as u32).to_be_bytes());
+            off += r.len();
+        }
+        for r in records {
+            out.extend_from_slice(&r);
+        }
+        out
+    }
+
+    #[test]
+    fn test_kf8_huge_link_offset_clamps_to_end() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("link.azw3");
+        let skel = b"<html><body></body></html>";
+        let frag0 = b"<p id=\"early\">First</p>";
+        let frag1 = b"<p id=\"late\"><a href=\"kindle:pos:fid:0001:off:FVVVVVVVVVVVV\">end</a></p>";
+        std::fs::write(&path, build_minimal_kf8(skel, frag0, frag1)).unwrap();
+
+        let book = convert(&path).unwrap();
+        assert!(
+            book.chapters[0].body.contains(r#"href="part0001.xhtml#late""#),
+            "expected clamped offset to resolve to #late, got: {}",
+            book.chapters[0].body
+        );
+    }
 }
