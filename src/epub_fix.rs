@@ -56,7 +56,27 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Join posix base directory and relative path, then normalize
+fn unescape_xml_attr(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+        .replace("&#X26;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+}
+
+fn epub_path_candidates(base_dir: &str, rel: &str) -> [String; 2] {
+    let unescaped = unescape_xml_attr(rel);
+    let joined = join_posix_path(base_dir, &unescaped);
+    let decoded = percent_decode(&joined);
+    [joined, decoded]
+}
 pub fn join_posix_path(base_dir: &str, relative: &str) -> String {
     if let Some(rest) = relative.strip_prefix('/') {
         normalize_posix_path(rest)
@@ -266,15 +286,12 @@ pub fn fix_body_id_links(files: &mut HashMap<String, Vec<u8>>, changes: &mut Vec
             let target = parts.next().unwrap_or("");
             let frag = parts.next().unwrap_or("");
 
-            let resolved = if target.is_empty() {
-                name.clone()
+            let expected_id = if target.is_empty() {
+                body_ids.get(&name)
             } else {
-                join_posix_path(base_dir, target)
+                let [joined, decoded] = epub_path_candidates(base_dir, target);
+                body_ids.get(&joined).or_else(|| body_ids.get(&decoded))
             };
-
-            let expected_id = body_ids
-                .get(&resolved)
-                .or_else(|| body_ids.get(&percent_decode(&resolved)));
             if expected_id.is_some_and(|id| id == frag) {
                 hit_count += 1;
                 return format!("{}{}{}{}", prefix, quote1, target, quote2);
@@ -320,8 +337,8 @@ pub fn fix_stray_images(files: &mut HashMap<String, Vec<u8>>, changes: &mut Vec<
 
             if !src.is_empty() {
                 let clean_src = src.split('#').next().unwrap_or("");
-                let resolved = join_posix_path(base_dir, clean_src);
-                if present.contains(&resolved) || present.contains(&percent_decode(&resolved)) {
+                let [joined, decoded] = epub_path_candidates(base_dir, clean_src);
+                if present.contains(&joined) || present.contains(&decoded) {
                     return tag.to_string();
                 }
             }

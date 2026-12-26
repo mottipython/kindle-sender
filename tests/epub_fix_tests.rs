@@ -333,3 +333,52 @@ fn test_fix_encoding_handles_utf8_bom_with_xml_declaration() {
     assert!(ch1.contains("utf-8"), "declaration should specify utf-8: {}", ch1);
     roxmltree::Document::parse(&ch1).expect("output XHTML must parse as valid XML");
 }
+
+#[test]
+fn test_fix_stray_images_keeps_entity_escaped_src() {
+    let tmp = tempdir().unwrap();
+    let book = tmp.path().join("amp.epub");
+
+    let file = File::create(&book).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(CONTAINER.as_bytes()).unwrap();
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(
+        OPF_TEMPLATE
+            .replace("{LANG}", "<dc:language>en</dc:language>")
+            .as_bytes(),
+    )
+    .unwrap();
+    zip.start_file("OEBPS/toc.xhtml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<a href="a&amp;b.xhtml#chap1-body">Ch1</a>
+</body></html>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/a&b.xhtml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body id="chap1-body">
+<img src="images/a&amp;b.png" alt="ok"/>
+</body></html>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/images/a&b.png", deflated).unwrap();
+    zip.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+    zip.finish().unwrap();
+
+    fix_epub(&book, true, None, "en").unwrap();
+
+    let toc = read_entry(&book, "OEBPS/toc.xhtml");
+    let ch1 = read_entry(&book, "OEBPS/a&b.xhtml");
+    assert!(ch1.contains("images/a&amp;b.png"), "a&amp;b.png removed: {}", ch1);
+    assert!(toc.contains(r#"href="a&amp;b.xhtml""#), "entity-escaped body-id fragment should be stripped: {}", toc);
+}
