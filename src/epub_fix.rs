@@ -122,13 +122,49 @@ pub fn read_all<P: AsRef<Path>>(path: P) -> Result<EpubContents, EpubFixError> {
     Ok((names, files))
 }
 
-/// Decode raw bytes to String, trying UTF-8, then latin-1 fallback.
-pub fn decode_text(data: &[u8]) -> String {
+fn decode_declared_encoding(data: &[u8]) -> Option<(&'static encoding_rs::Encoding, bool)> {
+    if let Some((enc, _)) = encoding_rs::Encoding::for_bom(data) {
+        return Some((enc, true));
+    }
+    let prefix_len = data.len().min(512);
+    let head = String::from_utf8_lossy(&data[..prefix_len]);
+    let decl_re =
+        Regex::new(r#"(?i)<\?xml[^>]*\bencoding\s*=\s*["']([^"']+)["']|<meta[^>]*\bcharset\s*=\s*["']?([a-z0-9._-]+)"#)
+            .unwrap();
+    let caps = decl_re.captures(&head)?;
+    let label = caps.get(1).or_else(|| caps.get(2))?.as_str().trim();
+    encoding_rs::Encoding::for_label(label.as_bytes()).map(|enc| (enc, false))
+}
+
+/// Decode raw bytes to `(String, was_non_utf8)`, respecting BOM, declared encoding, UTF-8, and latin-1 fallback.
+fn decode_text_with_encoding(data: &[u8]) -> (String, bool) {
+    if let Some((enc, has_bom)) = decode_declared_encoding(data) {
+        if enc == encoding_rs::UTF_8 {
+            let slice = if has_bom && data.starts_with(b"\xEF\xBB\xBF") {
+                &data[3..]
+            } else {
+                data
+            };
+            if let Ok(s) = std::str::from_utf8(slice) {
+                return (s.to_string(), false);
+            }
+            let (cow, _, _) = enc.decode(data);
+            return (cow.into_owned(), false);
+        }
+        let (cow, _, _) = enc.decode(data);
+        return (cow.into_owned(), true);
+    }
+
     if let Ok(s) = std::str::from_utf8(data) {
-        return s.to_string();
+        return (s.to_string(), false);
     }
     // Latin-1 fallback: each byte maps to char U+0000..U+00FF
-    data.iter().map(|&b| b as char).collect()
+    (data.iter().map(|&b| b as char).collect(), true)
+}
+
+/// Decode raw bytes to String, trying BOM/declared encoding, UTF-8, then latin-1 fallback.
+pub fn decode_text(data: &[u8]) -> String {
+    decode_text_with_encoding(data).0
 }
 
 /// Locate OPF path from container.xml, or fallback to scanning for .opf
@@ -160,7 +196,7 @@ pub fn fix_encoding(files: &mut HashMap<String, Vec<u8>>, changes: &mut Vec<Stri
             continue;
         }
 
-        let raw_text = decode_text(&files[&name]);
+        let (raw_text, non_utf8) = decode_text_with_encoding(&files[&name]);
         let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
         if let Some(mat) = xml_decl_re.find(text) {
             let decl = mat.as_str();
@@ -171,6 +207,11 @@ pub fn fix_encoding(files: &mut HashMap<String, Vec<u8>>, changes: &mut Vec<Stri
                 let new_text = format!("{}{}", fixed_decl, &text[mat.end()..]);
                 files.insert(name.clone(), new_text.into_bytes());
                 changes.push(format!("encoding: added utf-8 to declaration in {}", name));
+            } else if non_utf8 {
+                let fixed_decl = encoding_re.replace(decl, r#"encoding="utf-8""#);
+                let new_text = format!("{}{}", fixed_decl, &text[mat.end()..]);
+                files.insert(name.clone(), new_text.into_bytes());
+                changes.push(format!("encoding: converted to utf-8 in {}", name));
             }
         } else {
             let new_text = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n{}", text);

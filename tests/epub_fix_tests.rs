@@ -380,5 +380,73 @@ fn test_fix_stray_images_keeps_entity_escaped_src() {
     let toc = read_entry(&book, "OEBPS/toc.xhtml");
     let ch1 = read_entry(&book, "OEBPS/a&b.xhtml");
     assert!(ch1.contains("images/a&amp;b.png"), "a&amp;b.png removed: {}", ch1);
-    assert!(toc.contains(r#"href="a&amp;b.xhtml""#), "entity-escaped body-id fragment should be stripped: {}", toc);
+    assert!(
+        toc.contains(r#"href="a&amp;b.xhtml""#),
+        "entity-escaped body-id fragment should be stripped: {}",
+        toc
+    );
+}
+
+#[test]
+fn test_decode_text_and_fix_encoding_utf16_and_windows_1251() {
+    let tmp = tempdir().unwrap();
+    let book = tmp.path().join("encodings.epub");
+
+    let file = File::create(&book).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(CONTAINER.as_bytes()).unwrap();
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(
+        OPF_TEMPLATE
+            .replace("{LANG}", "<dc:language>en</dc:language>")
+            .as_bytes(),
+    )
+    .unwrap();
+
+    let ch1_str = "<?xml version=\"1.0\" encoding=\"utf-16\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Привет UTF16</p></body></html>";
+    let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+    for u in ch1_str.encode_utf16() {
+        utf16_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    zip.start_file("OEBPS/ch1.xhtml", deflated).unwrap();
+    zip.write_all(&utf16_bytes).unwrap();
+
+    let mut win1251_bytes =
+        b"<?xml version=\"1.0\" encoding=\"windows-1251\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>"
+            .to_vec();
+    win1251_bytes.extend_from_slice(&[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
+    win1251_bytes.extend_from_slice(b"</p></body></html>");
+    zip.start_file("OEBPS/ch2.xhtml", deflated).unwrap();
+    zip.write_all(&win1251_bytes).unwrap();
+    zip.finish().unwrap();
+
+    fix_epub(&book, true, None, "en").unwrap();
+
+    let ch1 = read_entry(&book, "OEBPS/ch1.xhtml");
+    assert!(ch1.contains("Привет UTF16"), "UTF-16 text garbled: {}", ch1);
+    assert_eq!(ch1.matches("<?xml").count(), 1, "duplicate XML decl: {}", ch1);
+    assert!(
+        ch1.contains(r#"encoding="utf-8""#),
+        "UTF-16 decl not normalized: {}",
+        ch1
+    );
+    roxmltree::Document::parse(&ch1).expect("UTF-16 converted output must parse cleanly");
+
+    let ch2 = read_entry(&book, "OEBPS/ch2.xhtml");
+    assert!(ch2.contains("Привет"), "windows-1251 text garbled: {}", ch2);
+    assert!(
+        ch2.contains(r#"encoding="utf-8""#),
+        "windows-1251 decl not normalized: {}",
+        ch2
+    );
+    roxmltree::Document::parse(&ch2).expect("windows-1251 converted output must parse cleanly");
+
+    let second = fix_epub(&book, true, None, "en").unwrap();
+    assert!(second.is_empty(), "re-running fix_epub must be a no-op: {:?}", second);
 }
