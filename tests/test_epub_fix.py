@@ -150,6 +150,31 @@ def main():
         ok &= check("images/a&amp;b.png" in bom_out, "entity-escaped image kept")
         ok &= check("Привет UTF16" in u16_out, "UTF-16 text decoded cleanly")
         ok &= check("Привет" in w1251_out, "windows-1251 text decoded cleanly")
+
+        # K1 / K2 / K5 / K9: UTF-8 page with lying windows-1252 meta, UTF-16 OPF, image quoting/comments
+        k_book = os.path.join(tmp, "xcheck.epub")
+        with zipfile.ZipFile(k_book, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", CONTAINER)
+            zf.writestr(
+                "OEBPS/content.opf",
+                ('<?xml version="1.0" encoding="utf-16"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                 '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Book</dc:title></metadata><manifest/><spine/></package>').encode("utf-16"),
+            )
+            zf.writestr(
+                "OEBPS/utf8_lying.xhtml",
+                ('<html xmlns="http://www.w3.org/1999/xhtml"><head><meta charset="windows-1252"/></head>'
+                 '<body><p>Привет UTF8</p><!-- <img src="gone.png"/> -->'
+                 '<img data-src="gone.png" alt="x > y" src="images/Harry\'s.png"/></body></html>').encode("utf-8"),
+            )
+            zf.writestr("OEBPS/images/Harry's.png", b"\x89PNG")
+        fix_epub(k_book)
+        k_opf = read(k_book, "OEBPS/content.opf")
+        k_page = read(k_book, "OEBPS/utf8_lying.xhtml")
+        ok &= check("<dc:language>en</dc:language>" in k_opf and 'encoding="utf-8"' in k_opf, "UTF-16 OPF rewritten as UTF-8")
+        ok &= check("Привет UTF8" in k_page, "K1 UTF-8 not garbled by meta windows-1252")
+        ok &= check('<!-- <img src="gone.png"/> -->' in k_page, "K5 comment preserved")
+        ok &= check("Harry's.png" in k_page, "K5 apostrophe & data-src image preserved")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

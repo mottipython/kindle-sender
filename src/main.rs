@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use kindle_sender::config;
 use kindle_sender::ebook_tools;
 use kindle_sender::epub_fix;
-use kindle_sender::pipeline::{process_file, Status};
+use kindle_sender::pipeline::{process_file, unique_output_path, Status};
 use kindle_sender::sender;
 use kindle_sender::watcher::{self, FolderWatcher};
 use std::path::PathBuf;
@@ -240,7 +240,7 @@ fn cmd_fix(files: Vec<PathBuf>, output_dir: Option<PathBuf>, lang: &str) -> anyh
 
     for (idx, path) in files.iter().enumerate() {
         println!("\n[{}/{}] -> {}", idx + 1, total, path.display());
-        let dest = output_dir.as_ref().map(|d| d.join(path.file_name().unwrap()));
+        let dest = output_dir.as_ref().map(|d| unique_output_path(d, path, ""));
         let dest_ref = dest.as_deref();
 
         match epub_fix::fix_epub(path, true, dest_ref, lang) {

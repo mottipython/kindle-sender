@@ -59,21 +59,9 @@ pub fn book_id(bytes: &[u8]) -> String {
     format!("urn:kindle-sender:{:016x}", h.finish())
 }
 
-/// Best-effort text decoding: UTF-8 (with BOM), else windows-1252.
+/// Best-effort text decoding (BOM, UTF-16 pattern, strict UTF-8, declared encoding, else cp1252).
 pub fn decode_bytes(raw: &[u8]) -> String {
-    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    if raw.starts_with(&[0xFF, 0xFE]) {
-        return encoding_rs::UTF_16LE.decode(&raw[2..]).0.into_owned();
-    }
-    if raw.starts_with(&[0xFE, 0xFF]) {
-        return encoding_rs::UTF_16BE.decode(&raw[2..]).0.into_owned();
-    }
-    match std::str::from_utf8(raw) {
-        Ok(s) => s.to_string(),
-        Err(_) => encoding_rs::WINDOWS_1252.decode(raw).0.into_owned(),
-    }
+    crate::epub_fix::decode_text(raw)
 }
 
 /// Rewrites `href="#id"` so links that cross chapter files point at the right file.

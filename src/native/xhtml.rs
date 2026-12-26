@@ -101,6 +101,7 @@ struct Ser<'a> {
     cur_title: Option<String>,
     stack: Vec<(String, String)>,
     anchors: HashMap<String, usize>,
+    pending_anchors: Vec<(Vec<String>, String)>,
     depth: usize,
 }
 
@@ -118,6 +119,7 @@ pub fn tidy(html: &str, hooks: &mut dyn Hooks) -> Parsed {
         cur_title: None,
         stack: Vec::new(),
         anchors: HashMap::new(),
+        pending_anchors: Vec::new(),
         depth: 0,
     };
     ser.walk(&dom.document);
@@ -136,11 +138,20 @@ pub fn tidy(html: &str, hooks: &mut dyn Hooks) -> Parsed {
             remap.push(None);
         }
     }
-    let anchors = ser
+    let mut anchors: HashMap<String, usize> = ser
         .anchors
         .into_iter()
         .filter_map(|(k, v)| remap.get(v).copied().flatten().map(|nv| (k, nv)))
         .collect();
+    if !ser.pending_anchors.is_empty() && !parts.is_empty() {
+        let last_idx = parts.len() - 1;
+        for (ids, html) in ser.pending_anchors {
+            parts[last_idx].push_str(&html);
+            for id in ids {
+                anchors.insert(id, last_idx);
+            }
+        }
+    }
     Parsed { parts, titles, anchors }
 }
 
@@ -172,6 +183,16 @@ fn text_of(node: &Handle, out: &mut String) {
 }
 
 impl Ser<'_> {
+    fn flush_pending_anchors(&mut self) {
+        let part_idx = self.parts.len();
+        for (ids, html) in self.pending_anchors.drain(..) {
+            self.cur.push_str(&html);
+            for id in ids {
+                self.anchors.insert(id, part_idx);
+            }
+        }
+    }
+
     fn finish_part(&mut self) {
         let mut part = std::mem::take(&mut self.cur);
         for (tag, _) in self.stack.iter().rev() {
@@ -191,7 +212,11 @@ impl Ser<'_> {
     fn walk(&mut self, node: &Handle) {
         match &node.data {
             NodeData::Text { contents } => {
-                self.cur.push_str(&esc(&contents.borrow()));
+                let text = contents.borrow();
+                if !text.trim().is_empty() {
+                    self.flush_pending_anchors();
+                }
+                self.cur.push_str(&esc(&text));
             }
             NodeData::Element { name, attrs, .. } => {
                 let tag: &str = &name.local;
@@ -243,21 +268,30 @@ impl Ser<'_> {
                     if !out_attrs.iter().any(|(k, _)| k == "alt") {
                         out_attrs.push(("alt".to_string(), String::new()));
                     }
+                    self.flush_pending_anchors();
+                }
+                if tag == "hr" {
+                    self.flush_pending_anchors();
                 }
                 if tag == "a" && !out_attrs.iter().any(|(k, _)| k == "href" || k == "id") {
                     self.walk_children(node);
                     return;
                 }
 
-                for (k, v) in &out_attrs {
-                    if k == "id" {
-                        self.anchors.insert(v.clone(), self.parts.len());
-                    }
-                }
+                let ids: Vec<String> = out_attrs
+                    .iter()
+                    .filter(|(k, _)| k == "id")
+                    .map(|(_, v)| v.clone())
+                    .collect();
 
                 let mut open = format!("<{}", tag);
                 for (k, v) in &out_attrs {
                     open.push_str(&format!(" {}=\"{}\"", k, esc(v)));
+                }
+
+                let part = self.parts.len();
+                for id in &ids {
+                    self.anchors.insert(id.clone(), part);
                 }
 
                 if VOID_TAGS.contains(&tag) {
@@ -266,6 +300,12 @@ impl Ser<'_> {
                     return;
                 }
                 open.push('>');
+
+                let is_anchor_only = tag == "a" && !out_attrs.iter().any(|(k, _)| k == "href") && !ids.is_empty();
+                if !is_anchor_only {
+                    self.flush_pending_anchors();
+                }
+                let start_pos = self.cur.len();
                 self.cur.push_str(&open);
 
                 if self.cur_title.is_none() && matches!(tag, "h1" | "h2" | "h3") {
@@ -281,6 +321,15 @@ impl Ser<'_> {
                 self.walk_children(node);
                 self.stack.pop();
                 self.cur.push_str(&format!("</{}>", tag));
+
+                if is_anchor_only && self.parts.len() == part && !has_content(&self.cur[start_pos..]) {
+                    // Defer empty anchors before headings/pagebreaks so they land in the next chapter.
+                    let html = self.cur.split_off(start_pos);
+                    for id in &ids {
+                        self.anchors.remove(id);
+                    }
+                    self.pending_anchors.push((ids, html));
+                }
             }
             _ => self.walk_children(node),
         }
@@ -315,6 +364,27 @@ mod tests {
         }
     }
 
+    fn parsed(body: &str) -> Parsed {
+        tidy(&format!("<html><body>{body}</body></html>"), &mut NoopHooks)
+    }
+
+    #[test]
+    fn an_anchor_may_hold_a_page_break() {
+        let long = "word ".repeat(50);
+        let p = parsed(&format!(
+            "<p>{long}</p><a id=\"one\">é<hr class=\"ks-pagebreak\"/>two</a>"
+        ));
+        assert_eq!(p.parts.len(), 2);
+        assert_eq!(p.anchors["one"], 0);
+    }
+
+    #[test]
+    fn a_wrapper_id_points_at_its_first_chapter() {
+        let p = parsed("<div id=\"all\"><p>a</p><hr class=\"ks-pagebreak\"/><p>b</p></div>");
+        assert_eq!(p.parts.len(), 2);
+        assert_eq!(p.anchors["all"], 0);
+    }
+
     #[test]
     fn test_dropped_empty_part_does_not_leave_dangling_anchor() {
         let html = "<html><body>\
@@ -326,18 +396,11 @@ mod tests {
             </body></html>";
         let mut hooks = NoopHooks;
         let mut parsed = tidy(html, &mut hooks);
-        assert!(
-            !parsed.anchors.contains_key("ch2"),
-            "dropped part's anchor must not stay in anchors"
-        );
         let files: Vec<String> = (0..parsed.parts.len())
             .map(|i| format!("chapter{}.xhtml", i + 1))
             .collect();
         fix_links(&mut parsed.parts, &files, &parsed.anchors);
-        assert!(
-            !parsed.parts[0].contains("#ch2"),
-            "must not emit dead fragment link: {}",
-            parsed.parts[0]
-        );
+        assert!(parsed.parts[0].contains("chapter2.xhtml#ch2"), "{}", parsed.parts[0]);
+        assert!(parsed.parts[1].contains("id=\"ch2\""), "{}", parsed.parts[1]);
     }
 }

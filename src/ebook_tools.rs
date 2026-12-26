@@ -410,6 +410,17 @@ fn search_openlibrary_cover_at(
     let docs = ol_data.docs?;
 
     let word_re = Regex::new(r"\w+").unwrap();
+    let title_words = |s: &str| -> Vec<String> {
+        let mut w: Vec<String> = word_re
+            .find_iter(&s.to_lowercase())
+            .map(|m| m.as_str().to_string())
+            .collect();
+        if matches!(w.first().map(String::as_str), Some("the" | "a" | "an")) && w.len() > 1 {
+            w.remove(0);
+        }
+        w
+    };
+    let want_exact = title_words(title);
     let want: HashSet<String> = word_re
         .find_iter(&title.to_lowercase())
         .map(|m| m.as_str().to_string())
@@ -427,19 +438,24 @@ fn search_openlibrary_cover_at(
         };
 
         let doc_title = doc.title.unwrap_or_default().to_lowercase();
-        let got: HashSet<String> = word_re
-            .find_iter(&doc_title)
-            .map(|m| m.as_str().to_string())
-            .filter(|w| w.len() > 2)
-            .collect();
-
-        if !want.is_empty() && want.is_disjoint(&got) {
-            continue;
-        }
-
         if let Some(ref sur) = surname {
+            let got: HashSet<String> = word_re
+                .find_iter(&doc_title)
+                .map(|m| m.as_str().to_string())
+                .filter(|w| w.len() > 2)
+                .collect();
+            if !want.is_empty() && want.is_disjoint(&got) {
+                continue;
+            }
             let authors = doc.author_name.unwrap_or_default().join(" ").to_lowercase();
             if !authors.contains(sur) {
+                continue;
+            }
+        } else {
+            // Without an author, require near-exact title match so personal docs
+            // never get an unrelated cover from a single shared word.
+            let got_exact = title_words(&doc_title);
+            if want_exact.is_empty() || got_exact != want_exact {
                 continue;
             }
         }
@@ -563,7 +579,7 @@ mod tests {
                         body.len(),
                         body
                     );
-                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
                     if has_author {
                         break;
                     }
@@ -588,6 +604,33 @@ mod tests {
             changes.len(),
             1,
             "expected cover to be fetched when author is placeholder Unknown"
+        );
+    }
+
+    #[test]
+    fn k4_authorless_cover_lookup_requires_near_exact_title() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let body = r#"{"docs":[{"title":"The Art of War","author_name":["Sun Tzu"],"cover_i":123}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        });
+
+        let url = format!("http://{}/search.json", addr);
+        let got = search_openlibrary_cover_at(&url, "http://covers/{cover_id}.jpg", "The Art of Cooking", None);
+        handle.join().unwrap();
+        assert!(
+            got.is_none(),
+            "expected None for unrelated authorless match, got {:?}",
+            got
         );
     }
 }

@@ -268,13 +268,17 @@ impl Fb2 {
                 out.push_str(&esc(c.text().unwrap_or("")));
             } else if c.is_element() {
                 let name = c.tag_name().name();
+                let id = c
+                    .attribute("id")
+                    .map(|i| format!(" id=\"{}\"", esc(i)))
+                    .unwrap_or_default();
                 let (open, close): (&str, &str) = match name {
-                    "emphasis" => ("<em>", "</em>"),
-                    "strong" => ("<strong>", "</strong>"),
-                    "strikethrough" => ("<s>", "</s>"),
-                    "sub" => ("<sub>", "</sub>"),
-                    "sup" => ("<sup>", "</sup>"),
-                    "code" => ("<code>", "</code>"),
+                    "emphasis" => ("em", "em"),
+                    "strong" => ("strong", "strong"),
+                    "strikethrough" => ("s", "s"),
+                    "sub" => ("sub", "sub"),
+                    "sup" => ("sup", "sup"),
+                    "code" => ("code", "code"),
                     _ => ("", ""),
                 };
                 match name {
@@ -285,9 +289,13 @@ impl Fb2 {
                             .map(|a| a.value())
                             .unwrap_or("");
                         if href.starts_with('#') || href.starts_with("http") {
-                            out.push_str(&format!("<a href=\"{}\">", esc(href)));
+                            out.push_str(&format!("<a{} href=\"{}\">", id, esc(href)));
                             self.inline(c, out, depth + 1);
                             out.push_str("</a>");
+                        } else if !id.is_empty() {
+                            out.push_str(&format!("<span{}>", id));
+                            self.inline(c, out, depth + 1);
+                            out.push_str("</span>");
                         } else {
                             self.inline(c, out, depth + 1);
                         }
@@ -299,13 +307,21 @@ impl Fb2 {
                             .map(|a| a.value())
                             .unwrap_or("");
                         if let Some(p) = self.image(href) {
-                            out.push_str(&format!("<img src=\"{}\" alt=\"\"/>", p));
+                            out.push_str(&format!("<img{} src=\"{}\" alt=\"\"/>", id, p));
                         }
                     }
                     _ => {
-                        out.push_str(open);
-                        self.inline(c, out, depth + 1);
-                        out.push_str(close);
+                        if !open.is_empty() {
+                            out.push_str(&format!("<{}{}>", open, id));
+                            self.inline(c, out, depth + 1);
+                            out.push_str(&format!("</{}>", close));
+                        } else if !id.is_empty() {
+                            out.push_str(&format!("<span{}>", id));
+                            self.inline(c, out, depth + 1);
+                            out.push_str("</span>");
+                        } else {
+                            self.inline(c, out, depth + 1);
+                        }
                     }
                 }
             }
@@ -326,62 +342,107 @@ impl Fb2 {
             return;
         }
         for c in node.children().filter(|c| c.is_element()) {
-            let id = c
-                .attribute("id")
-                .map(|i| format!(" id=\"{}\"", esc(i)))
-                .unwrap_or_default();
-            match c.tag_name().name() {
-                "title" => {
-                    let level = (depth + 1).min(5);
-                    out.push_str(&format!("<h{}{}>", level, id));
-                    let mut first = true;
-                    for p in c.children().filter(|p| p.is_element()) {
-                        if !first {
-                            out.push_str("<br/>");
-                        }
-                        first = false;
-                        self.inline(p, out, depth + 1);
+            self.block_element(c, out, depth);
+        }
+    }
+
+    fn block_element(&mut self, c: roxmltree::Node, out: &mut String, depth: usize) {
+        if depth >= MAX_FB2_DEPTH {
+            return;
+        }
+        let id = c
+            .attribute("id")
+            .map(|i| format!(" id=\"{}\"", esc(i)))
+            .unwrap_or_default();
+        match c.tag_name().name() {
+            "title" => {
+                let level = (depth + 1).min(5);
+                out.push_str(&format!("<h{}{}>", level, id));
+                let mut first = true;
+                for p in c.children().filter(|p| p.is_element()) {
+                    if !first {
+                        out.push_str("<br/>");
                     }
-                    out.push_str(&format!("</h{}>\n", level));
+                    first = false;
+                    self.inline(p, out, depth + 1);
                 }
-                "subtitle" => {
-                    out.push_str(&format!("<h4{}>", id));
-                    self.inline(c, out, depth + 1);
-                    out.push_str("</h4>\n");
-                }
-                "p" | "text-author" => {
-                    out.push_str(&format!("<p{}>", id));
-                    self.inline(c, out, depth + 1);
-                    out.push_str("</p>\n");
-                }
-                "v" => {
-                    out.push_str(&format!("<p{}>", id));
-                    self.inline(c, out, depth + 1);
-                    out.push_str("</p>\n");
-                }
-                "empty-line" => out.push_str("<p><br/></p>\n"),
-                "image" => {
-                    let href = c
-                        .attributes()
-                        .find(|a| a.name() == "href")
-                        .map(|a| a.value())
-                        .unwrap_or("");
-                    if let Some(p) = self.image(href) {
-                        out.push_str(&format!("<div{}><img src=\"{}\" alt=\"\"/></div>\n", id, p));
-                    }
-                }
-                "epigraph" | "cite" => {
-                    out.push_str(&format!("<blockquote{}>\n", id));
-                    self.block(c, out, depth + 1);
-                    out.push_str("</blockquote>\n");
-                }
-                "poem" | "stanza" | "section" => {
-                    out.push_str(&format!("<div{}>\n", id));
-                    self.block(c, out, depth + 1);
-                    out.push_str("</div>\n");
-                }
-                _ => {}
+                out.push_str(&format!("</h{}>\n", level));
             }
+            "subtitle" => {
+                out.push_str(&format!("<h4{}>", id));
+                self.inline(c, out, depth + 1);
+                out.push_str("</h4>\n");
+            }
+            "p" | "text-author" => {
+                out.push_str(&format!("<p{}>", id));
+                self.inline(c, out, depth + 1);
+                out.push_str("</p>\n");
+            }
+            "v" => {
+                out.push_str(&format!("<p{}>", id));
+                self.inline(c, out, depth + 1);
+                out.push_str("</p>\n");
+            }
+            "empty-line" => out.push_str("<p><br/></p>\n"),
+            "image" => {
+                let href = c
+                    .attributes()
+                    .find(|a| a.name() == "href")
+                    .map(|a| a.value())
+                    .unwrap_or("");
+                if let Some(p) = self.image(href) {
+                    out.push_str(&format!("<div{}><img src=\"{}\" alt=\"\"/></div>\n", id, p));
+                }
+            }
+            "epigraph" | "cite" => {
+                out.push_str(&format!("<blockquote{}>\n", id));
+                self.block(c, out, depth + 1);
+                out.push_str("</blockquote>\n");
+            }
+            "annotation" => {
+                out.push_str(&format!("<div class=\"annotation\"{}>\n", id));
+                self.block(c, out, depth + 1);
+                out.push_str("</div>\n");
+            }
+            "table" => {
+                out.push_str(&format!("<table{}>\n", id));
+                for tr in c.children().filter(|n| n.is_element() && n.has_tag_name("tr")) {
+                    let tr_id = tr
+                        .attribute("id")
+                        .map(|i| format!(" id=\"{}\"", esc(i)))
+                        .unwrap_or_default();
+                    out.push_str(&format!("<tr{}>", tr_id));
+                    for cell in tr
+                        .children()
+                        .filter(|n| n.is_element() && (n.has_tag_name("th") || n.has_tag_name("td")))
+                    {
+                        let tag = cell.tag_name().name();
+                        let cid = cell
+                            .attribute("id")
+                            .map(|i| format!(" id=\"{}\"", esc(i)))
+                            .unwrap_or_default();
+                        let colspan = cell
+                            .attribute("colspan")
+                            .map(|v| format!(" colspan=\"{}\"", esc(v)))
+                            .unwrap_or_default();
+                        let rowspan = cell
+                            .attribute("rowspan")
+                            .map(|v| format!(" rowspan=\"{}\"", esc(v)))
+                            .unwrap_or_default();
+                        out.push_str(&format!("<{}{}{}{}>", tag, cid, colspan, rowspan));
+                        self.inline(cell, out, depth + 1);
+                        out.push_str(&format!("</{}>", tag));
+                    }
+                    out.push_str("</tr>\n");
+                }
+                out.push_str("</table>\n");
+            }
+            "poem" | "stanza" | "section" => {
+                out.push_str(&format!("<div{}>\n", id));
+                self.block(c, out, depth + 1);
+                out.push_str("</div>\n");
+            }
+            _ => {}
         }
     }
 
@@ -502,8 +563,25 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
             }
             continue;
         }
+        let mut preamble = String::new();
+        for child in body.children().filter(|c| c.is_element() && !c.has_tag_name("section")) {
+            fb.block_element(child, &mut preamble, 0);
+        }
+        let mut preamble = Some((preamble, body));
         for sec in sections {
             let mut s = String::new();
+            let part_idx = bodies.len();
+            if let Some((pre, parent_body)) = preamble.take() {
+                if !pre.trim().is_empty() {
+                    s.push_str(&pre);
+                    for child in parent_body
+                        .children()
+                        .filter(|c| c.is_element() && !c.has_tag_name("section"))
+                    {
+                        collect_anchors(child, part_idx, &mut anchors);
+                    }
+                }
+            }
             fb.block_single(sec, &mut s);
             let t = sec
                 .children()
@@ -517,7 +595,7 @@ pub fn convert_fb2(path: &Path) -> Result<Book, NativeError> {
                 })
                 .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|t| !t.is_empty());
-            collect_anchors(sec, bodies.len(), &mut anchors);
+            collect_anchors(sec, part_idx, &mut anchors);
             titles.push(t);
             bodies.push(s);
         }

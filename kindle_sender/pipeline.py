@@ -39,6 +39,16 @@ def _safe_filename(name):
     return re.sub(r"\s+", " ", name)[:150] or "book"
 
 
+def _free_path(path):
+    """The path, or a numbered one beside it if that name is taken."""
+    stem, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(path):
+        path = f"{stem} ({n}){ext}"
+        n += 1
+    return path
+
+
 def process_file(path, cfg, log=print, cancelled=lambda: False):
     """Run one book through convert -> metadata -> cover -> fix -> send."""
     result = Result(path)
@@ -109,7 +119,7 @@ def process_file(path, cfg, log=print, cancelled=lambda: False):
         out_dir = cfg.get("output_dir") or ""
         if cfg.get("keep_copy") and out_dir:
             os.makedirs(out_dir, exist_ok=True)
-            final = os.path.join(out_dir, os.path.basename(staged))
+            final = _free_path(os.path.join(out_dir, os.path.basename(staged)))
             shutil.copy2(staged, final)
             result.output = final
 
