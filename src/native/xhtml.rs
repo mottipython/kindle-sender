@@ -93,13 +93,22 @@ const SKIP_TAGS: &[&str] = &[
     "script", "style", "head", "meta", "link", "title", "noscript", "template",
 ];
 
+struct OpenTag {
+    tag: String,
+    html: String,
+    without_id: String,
+    ids: Vec<String>,
+    /// Where `html` starts in the current part.
+    at: usize,
+}
+
 struct Ser<'a> {
     hooks: &'a mut dyn Hooks,
     parts: Vec<String>,
     titles: Vec<Option<String>>,
     cur: String,
     cur_title: Option<String>,
-    stack: Vec<(String, String)>,
+    stack: Vec<OpenTag>,
     anchors: HashMap<String, usize>,
     pending_anchors: Vec<(Vec<String>, String)>,
     depth: usize,
@@ -195,17 +204,31 @@ impl Ser<'_> {
 
     fn finish_part(&mut self) {
         let mut part = std::mem::take(&mut self.cur);
-        for (tag, _) in self.stack.iter().rev() {
-            part.push_str(&format!("</{}>", tag));
+        for open in self.stack.iter().rev() {
+            part.push_str(&format!("</{}>", open.tag));
         }
         self.parts.push(part);
         self.titles.push(self.cur_title.take());
     }
 
     fn page_break(&mut self) {
+        // An open element's id belongs to the part where its content starts, and only there.
+        for open in self.stack.iter_mut().rev().filter(|o| !o.ids.is_empty()) {
+            if has_content(&self.cur[open.at..]) {
+                open.html.clone_from(&open.without_id);
+                open.ids.clear();
+            } else {
+                self.cur
+                    .replace_range(open.at..open.at + open.html.len(), &open.without_id);
+                for id in &open.ids {
+                    self.anchors.insert(id.clone(), self.parts.len() + 1);
+                }
+            }
+        }
         self.finish_part();
-        for (_, open) in &self.stack {
-            self.cur.push_str(open);
+        for open in &mut self.stack {
+            open.at = self.cur.len();
+            self.cur.push_str(&open.html);
         }
     }
 
@@ -285,8 +308,13 @@ impl Ser<'_> {
                     .collect();
 
                 let mut open = format!("<{}", tag);
+                let mut without_id = open.clone();
                 for (k, v) in &out_attrs {
-                    open.push_str(&format!(" {}=\"{}\"", k, esc(v)));
+                    let attr = format!(" {}=\"{}\"", k, esc(v));
+                    open.push_str(&attr);
+                    if k != "id" {
+                        without_id.push_str(&attr);
+                    }
                 }
 
                 let part = self.parts.len();
@@ -300,6 +328,7 @@ impl Ser<'_> {
                     return;
                 }
                 open.push('>');
+                without_id.push('>');
 
                 let is_anchor_only = tag == "a" && !out_attrs.iter().any(|(k, _)| k == "href") && !ids.is_empty();
                 if !is_anchor_only {
@@ -317,7 +346,13 @@ impl Ser<'_> {
                     }
                 }
 
-                self.stack.push((tag.to_string(), open));
+                self.stack.push(OpenTag {
+                    tag: tag.to_string(),
+                    html: open,
+                    without_id,
+                    ids: ids.clone(),
+                    at: start_pos,
+                });
                 self.walk_children(node);
                 self.stack.pop();
                 self.cur.push_str(&format!("</{}>", tag));
@@ -366,6 +401,34 @@ mod tests {
 
     fn parsed(body: &str) -> Parsed {
         tidy(&format!("<html><body>{body}</body></html>"), &mut NoopHooks)
+    }
+
+    #[test]
+    fn an_id_stays_with_the_start_of_its_content() {
+        let brk = format!("<hr class=\"{PAGEBREAK_CLASS}\"/>");
+        for tag in ["div", "a"] {
+            let leading = tidy(&format!("<p>One</p><{tag} id=\"x\">{brk}Two</{tag}>"), &mut NoopHooks);
+            assert_eq!(leading.anchors.get("x"), Some(&1), "{tag}");
+            assert_eq!(
+                leading.parts.concat().matches("id=\"x\"").count(),
+                1,
+                "{:?}",
+                leading.parts
+            );
+            assert!(leading.parts[1].contains("id=\"x\""), "{:?}", leading.parts);
+
+            let first = tidy(&format!("<{tag} id=\"x\">{brk}Two</{tag}>"), &mut NoopHooks);
+            assert_eq!(first.anchors.get("x"), Some(&0), "{tag}");
+
+            let middle = tidy(&format!("<{tag} id=\"x\">One{brk}Two</{tag}>"), &mut NoopHooks);
+            assert_eq!(middle.anchors.get("x"), Some(&0), "{tag}");
+            assert_eq!(
+                middle.parts.concat().matches("id=\"x\"").count(),
+                1,
+                "{:?}",
+                middle.parts
+            );
+        }
     }
 
     #[test]
