@@ -236,6 +236,8 @@ struct Fb2 {
     used: HashMap<String, String>,
 }
 
+const MAX_FB2_DEPTH: usize = 200;
+
 impl Fb2 {
     fn image(&mut self, href: &str) -> Option<String> {
         let id = href.trim_start_matches('#');
@@ -254,7 +256,13 @@ impl Fb2 {
         Some(path)
     }
 
-    fn inline(&mut self, node: roxmltree::Node, out: &mut String) {
+    fn inline(&mut self, node: roxmltree::Node, out: &mut String, depth: usize) {
+        if depth >= MAX_FB2_DEPTH {
+            for n in node.descendants().filter(|n| n.is_text()) {
+                out.push_str(&esc(n.text().unwrap_or("")));
+            }
+            return;
+        }
         for c in node.children() {
             if c.is_text() {
                 out.push_str(&esc(c.text().unwrap_or("")));
@@ -278,10 +286,10 @@ impl Fb2 {
                             .unwrap_or("");
                         if href.starts_with('#') || href.starts_with("http") {
                             out.push_str(&format!("<a href=\"{}\">", esc(href)));
-                            self.inline(c, out);
+                            self.inline(c, out, depth + 1);
                             out.push_str("</a>");
                         } else {
-                            self.inline(c, out);
+                            self.inline(c, out, depth + 1);
                         }
                     }
                     "image" => {
@@ -296,7 +304,7 @@ impl Fb2 {
                     }
                     _ => {
                         out.push_str(open);
-                        self.inline(c, out);
+                        self.inline(c, out, depth + 1);
                         out.push_str(close);
                     }
                 }
@@ -305,6 +313,18 @@ impl Fb2 {
     }
 
     fn block(&mut self, node: roxmltree::Node, out: &mut String, depth: usize) {
+        if depth >= MAX_FB2_DEPTH {
+            let text: String = node
+                .descendants()
+                .filter(|n| n.is_text())
+                .map(|n| n.text().unwrap_or(""))
+                .collect();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push_str(&format!("<p>{}</p>\n", esc(trimmed)));
+            }
+            return;
+        }
         for c in node.children().filter(|c| c.is_element()) {
             let id = c
                 .attribute("id")
@@ -320,23 +340,23 @@ impl Fb2 {
                             out.push_str("<br/>");
                         }
                         first = false;
-                        self.inline(p, out);
+                        self.inline(p, out, depth + 1);
                     }
                     out.push_str(&format!("</h{}>\n", level));
                 }
                 "subtitle" => {
                     out.push_str(&format!("<h4{}>", id));
-                    self.inline(c, out);
+                    self.inline(c, out, depth + 1);
                     out.push_str("</h4>\n");
                 }
                 "p" | "text-author" => {
                     out.push_str(&format!("<p{}>", id));
-                    self.inline(c, out);
+                    self.inline(c, out, depth + 1);
                     out.push_str("</p>\n");
                 }
                 "v" => {
                     out.push_str(&format!("<p{}>", id));
-                    self.inline(c, out);
+                    self.inline(c, out, depth + 1);
                     out.push_str("</p>\n");
                 }
                 "empty-line" => out.push_str("<p><br/></p>\n"),
@@ -352,7 +372,7 @@ impl Fb2 {
                 }
                 "epigraph" | "cite" => {
                     out.push_str(&format!("<blockquote{}>\n", id));
-                    self.block(c, out, depth);
+                    self.block(c, out, depth + 1);
                     out.push_str("</blockquote>\n");
                 }
                 "poem" | "stanza" | "section" => {
@@ -547,5 +567,27 @@ mod tests {
             "expected link to chapter2.xhtml#n1, got: {}",
             book.chapters[0].body
         );
+    }
+
+    #[test]
+    fn test_fb2_deep_nesting_does_not_overflow_stack() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("deep.fb2");
+        let depth = 50_000;
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><FictionBook><description><title-info><book-title>Deep</book-title></title-info></description><body>",
+        );
+        for _ in 0..depth {
+            xml.push_str("<section>");
+        }
+        xml.push_str("<p>hello</p>");
+        for _ in 0..depth {
+            xml.push_str("</section>");
+        }
+        xml.push_str("</body></FictionBook>");
+        std::fs::write(&path, xml).unwrap();
+
+        let book = convert_fb2(&path).unwrap();
+        assert!(book.chapters[0].body.contains("hello"));
     }
 }
