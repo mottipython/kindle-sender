@@ -234,3 +234,60 @@ fn test_read_all_ignores_bogus_zip64_size() {
     assert_eq!(names, vec!["test.txt"]);
     assert!(files["test.txt"].is_empty());
 }
+
+#[test]
+fn test_fix_epub_preserves_percent_encoded_images_and_strips_percent_encoded_body_id() {
+    let tmp = tempdir().unwrap();
+    let book = tmp.path().join("encoded.epub");
+
+    let file = File::create(&book).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(CONTAINER.as_bytes()).unwrap();
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(
+        OPF_TEMPLATE
+            .replace("{LANG}", "<dc:language>en</dc:language>")
+            .as_bytes(),
+    )
+    .unwrap();
+    zip.start_file("OEBPS/toc.xhtml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body>
+<a href="chapter%201.xhtml#chap1-body">Ch1</a>
+</body></html>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/chapter 1.xhtml", deflated).unwrap();
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><body id="chap1-body">
+<img src="images/my%20pic.png" alt="ok"/>
+</body></html>"#,
+    )
+    .unwrap();
+    zip.start_file("OEBPS/images/my pic.png", deflated).unwrap();
+    zip.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+    zip.finish().unwrap();
+
+    fix_epub(&book, true, None, "en").unwrap();
+
+    let toc = read_entry(&book, "OEBPS/toc.xhtml");
+    let ch1 = read_entry(&book, "OEBPS/chapter 1.xhtml");
+    assert!(
+        ch1.contains("images/my%20pic.png"),
+        "valid percent-encoded img must not be deleted: {}",
+        ch1
+    );
+    assert!(
+        toc.contains(r#"href="chapter%201.xhtml""#),
+        "percent-encoded body-id fragment should be stripped: {}",
+        toc
+    );
+}

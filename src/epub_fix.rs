@@ -38,6 +38,24 @@ pub fn normalize_posix_path(path: &str) -> String {
     parts.join("/")
 }
 
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Join posix base directory and relative path, then normalize
 pub fn join_posix_path(base_dir: &str, relative: &str) -> String {
     if let Some(rest) = relative.strip_prefix('/') {
@@ -253,11 +271,12 @@ pub fn fix_body_id_links(files: &mut HashMap<String, Vec<u8>>, changes: &mut Vec
                 join_posix_path(base_dir, target)
             };
 
-            if let Some(expected_id) = body_ids.get(&resolved) {
-                if expected_id == frag {
-                    hit_count += 1;
-                    return format!("{}{}{}{}", prefix, quote1, target, quote2);
-                }
+            let expected_id = body_ids
+                .get(&resolved)
+                .or_else(|| body_ids.get(&percent_decode(&resolved)));
+            if expected_id.is_some_and(|id| id == frag) {
+                hit_count += 1;
+                return format!("{}{}{}{}", prefix, quote1, target, quote2);
             }
 
             caps.get(0).unwrap().as_str().to_string()
@@ -301,7 +320,7 @@ pub fn fix_stray_images(files: &mut HashMap<String, Vec<u8>>, changes: &mut Vec<
             if !src.is_empty() {
                 let clean_src = src.split('#').next().unwrap_or("");
                 let resolved = join_posix_path(base_dir, clean_src);
-                if present.contains(&resolved) {
+                if present.contains(&resolved) || present.contains(&percent_decode(&resolved)) {
                     return tag.to_string();
                 }
             }
