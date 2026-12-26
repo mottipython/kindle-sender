@@ -291,3 +291,45 @@ fn test_fix_epub_preserves_percent_encoded_images_and_strips_percent_encoded_bod
         toc
     );
 }
+
+#[test]
+fn test_fix_encoding_handles_utf8_bom_with_xml_declaration() {
+    let tmp = tempdir().unwrap();
+    let book = tmp.path().join("bom.epub");
+
+    let file = File::create(&book).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    zip.start_file("mimetype", stored).unwrap();
+    zip.write_all(b"application/epub+zip").unwrap();
+    zip.start_file("META-INF/container.xml", deflated).unwrap();
+    zip.write_all(CONTAINER.as_bytes()).unwrap();
+    zip.start_file("OEBPS/content.opf", deflated).unwrap();
+    zip.write_all(
+        OPF_TEMPLATE
+            .replace("{LANG}", "<dc:language>en</dc:language>")
+            .as_bytes(),
+    )
+    .unwrap();
+    zip.start_file("OEBPS/chapter1.xhtml", deflated).unwrap();
+    zip.write_all(
+        "\u{FEFF}<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Café</p></body></html>"
+            .as_bytes(),
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    fix_epub(&book, true, None, "en").unwrap();
+
+    let ch1 = read_entry(&book, "OEBPS/chapter1.xhtml");
+    assert_eq!(
+        ch1.matches("<?xml").count(),
+        1,
+        "must not produce duplicate XML declaration: {}",
+        ch1
+    );
+    assert!(ch1.contains("utf-8"), "declaration should specify utf-8: {}", ch1);
+    roxmltree::Document::parse(&ch1).expect("output XHTML must parse as valid XML");
+}

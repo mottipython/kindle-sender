@@ -140,8 +140,9 @@ pub fn fix_encoding(files: &mut HashMap<String, Vec<u8>>, changes: &mut Vec<Stri
             continue;
         }
 
-        let text = decode_text(&files[&name]);
-        if let Some(mat) = xml_decl_re.find(&text) {
+        let raw_text = decode_text(&files[&name]);
+        let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
+        if let Some(mat) = xml_decl_re.find(text) {
             let decl = mat.as_str();
             if !encoding_re.is_match(decl) {
                 let trimmed = decl.trim_end();
