@@ -117,6 +117,39 @@ def main():
         before = open(clean, "rb").read()
         fix_epub(clean)
         ok &= check(open(clean, "rb").read() == before, "already-clean book untouched")
+
+        # Claude cross-check cases: encoded/escaped img src, UTF-8 BOM, UTF-16, windows-1251
+        edge = os.path.join(tmp, "edge.epub")
+        with zipfile.ZipFile(edge, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip", zipfile.ZIP_STORED)
+            zf.writestr("META-INF/container.xml", CONTAINER)
+            zf.writestr("OEBPS/content.opf", OPF.format(lang="<dc:language>en</dc:language>"))
+            zf.writestr(
+                "OEBPS/bom.xhtml",
+                ('\ufeff<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml">'
+                 '<body><img src="images/my%20pic.png"/><img src="images/a&amp;b.png"/></body></html>').encode("utf-8"),
+            )
+            zf.writestr(
+                "OEBPS/u16.xhtml",
+                ('<?xml version="1.0" encoding="utf-16"?><html xmlns="http://www.w3.org/1999/xhtml">'
+                 '<body><p>Привет UTF16</p></body></html>').encode("utf-16"),
+            )
+            zf.writestr(
+                "OEBPS/w1251.xhtml",
+                ('<?xml version="1.0" encoding="windows-1251"?><html xmlns="http://www.w3.org/1999/xhtml">'
+                 '<body><p>Привет</p></body></html>').encode("windows-1251"),
+            )
+            zf.writestr("OEBPS/images/my pic.png", b"\x89PNG")
+            zf.writestr("OEBPS/images/a&b.png", b"\x89PNG")
+        fix_epub(edge)
+        bom_out = read(edge, "OEBPS/bom.xhtml")
+        u16_out = read(edge, "OEBPS/u16.xhtml")
+        w1251_out = read(edge, "OEBPS/w1251.xhtml")
+        ok &= check(bom_out.count("<?xml") == 1, "BOM page keeps single XML declaration")
+        ok &= check("images/my%20pic.png" in bom_out, "percent-encoded image kept")
+        ok &= check("images/a&amp;b.png" in bom_out, "entity-escaped image kept")
+        ok &= check("Привет UTF16" in u16_out, "UTF-16 text decoded cleanly")
+        ok &= check("Привет" in w1251_out, "windows-1251 text decoded cleanly")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

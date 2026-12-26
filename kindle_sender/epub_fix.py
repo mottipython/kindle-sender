@@ -15,11 +15,14 @@ Four fixes, all applied in-memory then repacked atomically:
 
 from __future__ import annotations
 
+import codecs
+import html
 import os
 import posixpath
 import re
 import shutil
 import tempfile
+from urllib.parse import unquote
 import zipfile
 
 XHTML_EXT = (".xhtml", ".html", ".htm", ".xht")
@@ -53,8 +56,28 @@ def _read_all(path):
         return names, {n: zf.read(n) for n in names}
 
 
+_DECLARED_ENCODING = re.compile(
+    rb"""<\?xml[^>]*\bencoding\s*=\s*["']([^"']+)["']|<meta[^>]*\bcharset\s*=\s*["']?([a-zA-Z0-9._-]+)""",
+    re.IGNORECASE,
+)
+
+
 def _decode(data):
-    for enc in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", "replace"), "utf-16"
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig", "replace"), "utf-8-sig"
+    decl = _DECLARED_ENCODING.search(data[:512])
+    if decl:
+        enc_bytes = decl.group(1) or decl.group(2)
+        enc_name = enc_bytes.decode("ascii", "ignore").strip()
+        if enc_name and enc_name.lower() not in ("utf-8", "utf8"):
+            try:
+                codecs.lookup(enc_name)
+                return data.decode(enc_name), enc_name.lower()
+            except (LookupError, UnicodeDecodeError):
+                pass
+    for enc in ("utf-8", "cp1252", "latin-1"):
         try:
             return data.decode(enc), enc
         except UnicodeDecodeError:
@@ -81,7 +104,8 @@ def _fix_encoding(files, changes):
     for name in list(files):
         if not name.lower().endswith(XHTML_EXT):
             continue
-        text, _ = _decode(files[name])
+        raw_text, enc = _decode(files[name])
+        text = raw_text.lstrip("\ufeff")
         decl = _XML_DECL.match(text)
         if decl is None:
             files[name] = ('<?xml version="1.0" encoding="utf-8"?>\n' + text).encode("utf-8")
@@ -90,6 +114,10 @@ def _fix_encoding(files, changes):
             fixed = decl.group(0).rstrip()[:-2].rstrip() + ' encoding="utf-8"?>'
             files[name] = (fixed + text[decl.end():]).encode("utf-8")
             changes.append(f"encoding: added utf-8 to declaration in {name}")
+        elif enc not in ("utf-8", "utf-8-sig"):
+            fixed = _XML_DECL_ENCODING.sub('encoding="utf-8"', decl.group(0), count=1)
+            files[name] = (fixed + text[decl.end():]).encode("utf-8")
+            changes.append(f"encoding: normalized {enc} to utf-8 in {name}")
 
 
 def _fix_language(files, changes, default_lang="en"):
@@ -118,6 +146,14 @@ def _fix_language(files, changes, default_lang="en"):
         changes.append(f"language: missing -> {default_lang!r}")
 
 
+def _candidate_paths(base, raw):
+    unescaped = html.unescape(raw)
+    return (
+        posixpath.normpath(posixpath.join(base, unescaped)),
+        posixpath.normpath(posixpath.join(base, unquote(unescaped))),
+    )
+
+
 def _fix_body_id_links(files, changes):
     # Collect every id that sits on a <body> tag, keyed by archive path.
     body_ids = {}
@@ -143,8 +179,11 @@ def _fix_body_id_links(files, changes):
             if "#" not in href or href.startswith(("http:", "https:", "mailto:")):
                 return match.group(0)
             target, _, frag = href.partition("#")
-            resolved = posixpath.normpath(posixpath.join(base, target)) if target else name
-            if body_ids.get(resolved) != frag:
+            if target:
+                candidates = _candidate_paths(base, target)
+                if not any(body_ids.get(c) == frag for c in candidates):
+                    return match.group(0)
+            elif body_ids.get(name) != frag:
                 return match.group(0)
             hits.append(href)
             return f"{match.group(1)}{match.group(2)}{target or ''}{match.group(4)}"
@@ -171,8 +210,8 @@ def _fix_stray_images(files, changes):
             if src.startswith(("http:", "https:", "data:")):
                 return tag
             if src:
-                resolved = posixpath.normpath(posixpath.join(base, src.split("#")[0]))
-                if resolved in present:
+                clean_src = src.split("#")[0]
+                if any(c in present for c in _candidate_paths(base, clean_src)):
                     return tag
             removed.append(src)
             return ""
